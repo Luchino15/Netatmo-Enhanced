@@ -35,7 +35,10 @@ class FakeConfigEntryAuthFailed(Exception):
 
 
 class FakeHomeAssistantError(Exception):
-    pass
+    def __init__(self, message, *, translation_domain=None, translation_key=None):
+        super().__init__(message)
+        self.translation_domain = translation_domain
+        self.translation_key = translation_key
 
 
 class OfflineUpdateCoordinator:
@@ -172,8 +175,11 @@ class PushHarness:
     """Drive the real integration code through a signed request and fake HTTP."""
 
     @classmethod
-    async def create(cls, mode="push", *, multi=False, real_ha=HA_AVAILABLE):
+    async def create(cls, mode="push", *, multi=False, real_ha=HA_AVAILABLE, command_cache=False):
         self = cls(mode=mode, multi=multi, real_ha=real_ha)
+        if not command_cache:
+            # Keep older tests on full preflight unless they exercise the cache.
+            self.coordinator._command_can_use_cache = Mock(return_value=False)
         try:
             await self.coordinator.async_config_entry_first_refresh()
             self.remove_listener = self.coordinator.async_add_listener(self._on_update)

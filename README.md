@@ -1,12 +1,14 @@
-# Netatmo Enhanced 0.5.0 sperimentale
+# Netatmo Enhanced 0.6.0 sperimentale
 
-Integrazione non ufficiale per BTicino Smarther BNS su Home Assistant. La modalità sperimentale **Aggiornamento diretto (Cloud Push)** aggiorna le entità con i dati autenticati del webhook Netatmo. L’aggiornamento mantiene il dominio `netatmo_enhanced`, la voce d’integrazione, gli identificativi delle entità e del dispositivo, lo storico, le credenziali OAuth e la registrazione webhook esistente. Netatmo Enhanced può convivere con Netatmo e Netatmo Sync Fix.
+Integrazione non ufficiale per BTicino Smarther BNS su Home Assistant. La modalità sperimentale **Aggiornamento diretto (Cloud Push)** aggiorna le entità con i dati autenticati del webhook Netatmo. La 0.6.0 gestisce gli esiti incerti dei comandi, riduce le letture preliminari quando lo stato è affidabile e applica direttamente lo spegnimento in raffrescamento. L’aggiornamento conserva la voce, le entità e lo storico. [Collaudo e verifica di indipendenza](docs/collaudo-0.6.0.md).
 
 ## Installazione tramite Marketplace (Home Assistant 2026.11+)
 
-A installazione esistente, abilita **Pre-release** nella scheda Marketplace del repository quando la 0.5.0 è disponibile. Installa l’aggiornamento e riavvia Home Assistant mantenendo la stessa voce d’integrazione. Per la prima installazione aggiungi `https://github.com/Luchino15/Netatmo-Enhanced` da **Impostazioni → Marketplace → Aggiungi da link**. [Installazione, collaudo e rollback alla 0.4.0](docs/collaudo-0.5.0.md).
+A installazione esistente, abilita **Pre-release** nella scheda Marketplace del repository quando la 0.6.0 è disponibile. Installa l’aggiornamento e riavvia Home Assistant mantenendo la stessa voce d’integrazione. Per la prima installazione aggiungi `https://github.com/Luchino15/Netatmo-Enhanced` da **Impostazioni → Marketplace → Aggiungi da link**. [Installazione, collaudo e rollback alla 0.5.0](docs/collaudo-0.6.0.md).
 
 Per installare manualmente, fai un backup, sostituisci `/config/custom_components/netatmo_enhanced/` con la cartella omonima dall’archivio sorgente della versione scelta e riavvia Home Assistant mantenendo la voce d’integrazione. Nelle installazioni nuove i webhook partono disattivati. Negli aggiornamenti si conserva la modalità già impostata.
+
+L’icona **Quadrante** rappresenta il termostato con due frecce per riscaldamento e raffrescamento. Home Assistant carica icona e logotipo da `custom_components/netatmo_enhanced/brand/`, con varianti ad alta risoluzione e per il tema scuro. [Anteprime e sorgenti](docs/brand/README.md), [asset locali Home Assistant](https://contributors.home-assistant.io/marketplace/guides/integrations/).
 
 ## Boost e regolazione manuale
 
@@ -23,11 +25,11 @@ La scadenza effettiva dell’override viene dal termostato ed è visibile nel se
 
 Durante Boost il termostato può comunicare un setpoint nullo. In quel caso la temperatura richiesta resta vuota e l’azione climate segue lo stato del modulo. Lo Smarther può avviare Boost dall’app o dal display, con durate di 30, 60 e 90 minuti. [Manuale BTicino Smarther2](https://www.bticino.it/sites/default/files/2025-04/catalogo-smarther2-manuale-utente.pdf).
 
-La diagnostica della 0.4.0 ha rilevato sul campo il Boost in riscaldamento avviato e interrotto da app e display. Le nuove scritture in entrambe le stagioni usano l’API pubblica Home + Control e vanno collaudate su BNS. [API Netatmo `setstate`](https://dev.netatmo.com/apidocumentation/control#setstate), [prove Boost sul termostato](docs/collaudo-0.5.0.md#prove-boost).
+Il collaudo della 0.5.0 ha verificato Boost in riscaldamento e in raffrescamento sullo Smarther BNS. Le azioni usano l’API pubblica Home + Control e attendono la conferma del dispositivo. [API Netatmo `setstate`](https://dev.netatmo.com/apidocumentation/control#setstate) · [Prove Boost sul termostato](docs/collaudo-0.5.0.md#prove-boost).
 
 ## Raffrescamento e programmazione
 
-In raffrescamento Home Assistant espone **Spento** e **Auto**. Con la casa in Programmazione, **Auto** ripristina la modalità automatica della stanza. Il selettore mostra le programmazioni della stagione attiva. Il cambio stagione si esegue in Home + Control. La scrittura di **Assente** estivo resta fuori dalle funzioni supportate. In riscaldamento l’integrazione espone **Antigelo**. [Cambio stagione su Smarther](https://support.legrand.com/hc/en-us/articles/27800001882642-How-can-I-switch-from-heating-to-cooling-mode-on-my-Smarther-with-Netatmo-smart-thermostat), [API Netatmo `setstate`](https://dev.netatmo.com/apidocumentation/control#setstate).
+In raffrescamento Home Assistant espone **Spento** e **Auto**. Un evento di spegnimento può azzerare setpoint e scadenza. Con la casa in Programmazione, **Auto** ripristina la modalità automatica della stanza e mostra il nuovo setpoint quando viene confermato. Il selettore mostra le programmazioni della stagione attiva. Il cambio stagione si esegue in Home + Control. In riscaldamento l’integrazione espone **Antigelo**. [Cambio stagione su Smarther](https://support.legrand.com/hc/en-us/articles/27800001882642-How-can-I-switch-from-heating-to-cooling-mode-on-my-Smarther-with-Netatmo-smart-thermostat), [API Netatmo `setstate`](https://dev.netatmo.com/apidocumentation/control#setstate).
 
 ## Modalità webhook
 
@@ -40,7 +42,7 @@ Apri **Impostazioni → Dispositivi e servizi → Netatmo Enhanced → Configura
 | Ricezione e aggiornamento API | Le notifiche pertinenti avviano un ciclo API accorpato, con almeno 60 secondi dall’inizio dell’ultima lettura del coordinatore. |
 | Aggiornamento diretto (Cloud Push) | I campi supportati aggiornano subito le entità. I dati incompleti o ambigui possono avviare la riconciliazione API con lo stesso intervallo minimo. Con il polling abilitato in Home Assistant, la verifica di riserva continua ogni 10 minuti. |
 
-Il passaggio tra le modalità si applica alla voce già caricata. Per tornare alla strategia con lettura API dopo i webhook seleziona **Ricezione e aggiornamento API**. Per ripristinare la versione precedente, installa la 0.4.0 dal Marketplace oppure dal relativo archivio sorgente, conservando la voce esistente. [Rollback e verifica](docs/collaudo-0.5.0.md#rollback-alla-040).
+Il passaggio tra le modalità si applica alla voce già caricata. Per tornare alla strategia con lettura API dopo i webhook seleziona **Ricezione e aggiornamento API**. Per ripristinare la versione precedente, installa la 0.5.0 dal Marketplace oppure dal relativo archivio sorgente, conservando la voce esistente. [Rollback e verifica](docs/collaudo-0.6.0.md#rollback-alla-050).
 
 La classificazione Marketplace `cloud_polling` resta valida per la configurazione predefinita e per le modalità precedenti. La sola modalità diretta usa Cloud Push come sorgente primaria con polling di riserva.
 
@@ -49,8 +51,13 @@ La classificazione Marketplace `cloud_polling` resta valida per la configurazion
 - Con proxy o tunnel, inoltra `POST /api/webhook/<id>` all’URL esterno HTTPS di Home Assistant preservando corpo e intestazione `X-Netatmo-secret`. Tratta il percorso completo come riservato.
 - La firma HMAC-SHA256 viene verificata sul corpo originale con il client secret dell’applicazione personale e un confronto a tempo costante. L’adattatore accetta corpi fino a 256 KiB e concede fino a 3 secondi per leggerli. Una firma mancante o errata viene rifiutata con HTTP 403.
 - L’identificativo casa può arrivare come `home_id` o `home.id` nella radice o in `extra_params`. La modalità diretta aggiorna i campi presenti per case, stanze e moduli già noti. Gli aggiornamenti tengono conto del singolo campo o gruppo di campi e di `sequence_id` quando disponibile. La modalità globale, la modalità stanza, la stagione e la programmazione rimangono distinte. Lo stato operativo deriva dalle richieste del modulo e il setpoint resta quello comunicato dal termostato, anche durante il preriscaldamento.
-- Una programmazione sconosciuta, una topologia cambiata o dati ambigui fanno accodare una verifica API. Le risposte API che si sovrappongono a un push conservano i campi più recenti e la protezione si esaurisce dopo una finestra limitata. Verifiche ravvicinate vengono accorpate. Dopo l’aggiunta di un nuovo Smarther, ricarica la voce per creare le sue entità.
-- I comandi Home Assistant mantengono la verifica iniziale e possono essere confermati da un push pertinente. Se la conferma manca, è prevista una lettura API. Il ritorno alla programmazione mantiene l’uso di `setstate` con `therm_setpoint_mode=home` per chiudere la modifica manuale.
+- Una programmazione sconosciuta, una topologia cambiata o dati ambigui fanno accodare una verifica API. Un evento riconosciuto che lascia lo stato invariato evita questa lettura. Le risposte API che si sovrappongono a un push conservano i campi più recenti e la protezione si esaurisce dopo una finestra limitata. Verifiche ravvicinate vengono accorpate. Dopo l’aggiunta di un nuovo Smarther, ricarica la voce per creare le sue entità.
+
+## Comandi e recupero API
+
+- In Cloud Push, la verifica preliminare di un comando può riutilizzare lo stato del coordinatore quando la registrazione è confermata, il dispositivo è raggiungibile, l’ultima lettura riuscita risale a non più di 60 secondi e la voce è priva di riconciliazioni o ambiguità pendenti. Negli altri casi verifica con le API. Il polling di riserva resta a 10 minuti.
+- Le letture con errori HTTP 502, 503, 504 o errori di rete transitori possono effettuare un solo ritentativo per endpoint. L’attesa inline va da due a otto secondi secondo `Retry-After`. Se l’attesa è più lunga, le letture successive rispettano la scadenza indicata. Il cooldown 429 resta separato.
+- Una scrittura con esito incerto viene verificata con un push autenticato compatibile ricevuto dopo l’invio oppure con le API. Un secondo invio è ammesso per alcuni comandi espliciti se due letture attendibili confermano lo stato precedente, il contesto e l’intento sono ancora validi e l’eventuale scadenza è ancora futura. Il normale setpoint manuale ha una durata implicita e segue la sola verifica dell’esito. Il ritorno alla programmazione conserva `setstate` con `therm_setpoint_mode=home` per chiudere l’override manuale.
 
 ## Registrazione webhook v1
 
@@ -65,8 +72,8 @@ L’host API è `https://api.netatmo.com`. Il codice usa il percorso senza slash
 
 - Scarica la diagnostica dal menu della voce **Netatmo Enhanced** in **Impostazioni → Dispositivi e servizi**. Contiene fino a 100 eventi autenticati e 40 eventi di controllo, con esiti, identificativi pseudonimizzati, latenze e contatori HTTP e del coordinatore. Il tempo dalla ricezione alla pubblicazione misura il tratto interno a Home Assistant. [Diagnostica dei controlli e misurazione](docs/collaudo-0.5.0.md#preparazione-e-misurazione).
 - `invalid_external_https_url` indica che Home Assistant non ha fornito un URL esterno HTTPS utilizzabile. `get_http_401` o `post_http_401` indicano un problema di autorizzazione e `403` può dipendere dall’abilitazione dell’app. Un `post_http_409` lascia intatte le registrazioni esistenti. Dopo aver risolto la causa, ricarica la voce per ripetere il GET. Per un 429 attendi la scadenza del cooldown.
-- Ogni ciclo API legge l’inventario e lo stato di ogni casa con Smarther BNS. Il cooldown HTTP 429 parte da almeno 15 minuti, può essere prolungato da `Retry-After` ed è locale alla voce. Timeout e indisponibilità temporanee ricadono sui meccanismi di recupero del coordinatore.
-- Nel collaudo della 0.4.0 su Raspberry Pi 4, 84 aggiornamenti diretti hanno avuto latenza interna mediana di 3,814 ms e massima di 6,228 ms. I test offline della 0.5.0 usano fixture sintetiche e trasporto simulato. Il collaudo delle nuove scritture e della scadenza effettiva richiede il termostato. [Procedura e misurazione](docs/collaudo-0.5.0.md).
+- Un aggiornamento API completo legge l’inventario e lo stato di ogni casa con Smarther BNS. Il cooldown HTTP 429 parte da almeno 15 minuti, può essere prolungato da `Retry-After` ed è locale alla voce. La sezione `cloud_push` include `api_recovery`, `started_at_utc` e `uptime_seconds` per attribuire recuperi e confrontare prove della stessa sessione.
+- Nella sessione lunga della 0.5.0 su Raspberry Pi 4, 97 aggiornamenti diretti hanno avuto latenza interna mediana di 3,848 ms e massima di 5,441 ms. Le prove della 0.6.0 usano fixture sintetiche e trasporto simulato. Il recupero e l’indipendenza dalle altre integrazioni richiedono riscontri sull’impianto. [Procedura e misurazione](docs/collaudo-0.6.0.md).
 
 Test da eseguire dalla radice dell’archivio con `python -m unittest discover -s tests -v`.
 

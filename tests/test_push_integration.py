@@ -176,6 +176,49 @@ class PushIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.harness.state[MODULE]["active_schedule_id"], WINTER_ALT)
         self.assertEqual(self.harness.state[MODULE]["target_temperature"], 18.5)
 
+    async def test_signed_cooling_off_and_automatic_publish_with_no_extra_api_calls(self):
+        h = self.harness
+        entities = await setup_entities(h.coordinator)
+        climate = entities[f"{MODULE}_climate"]
+        target = entities[f"{MODULE}_target_temperature"]
+        api_calls_before = list(h.api_calls)
+        await self.deliver(season_event("cooling"))
+        off = room_event(465, cooling_setpoint_mode="off", cooling_setpoint_temperature=None,
+                         cooling_setpoint_end_time=None, therm_measured_temperature=24.2)
+        await self.deliver(off)
+        self.assertEqual(climate.hvac_mode, "off")
+        self.assertIsNone(climate.native_target_temperature)
+        self.assertIsNone(target.native_value)
+        self.assertEqual(h.state[MODULE]["home_mode"], "schedule")
+        await self.deliver(off)
+        self.assertTrue(h.adapter.diagnostics()["recent_events"][-1]["duplicate"])
+        await self.deliver(season_event("cooling"))
+        self.assertEqual(h.adapter.diagnostics()["recent_events"][-1]["refresh"], "no_api_needed")
+
+        await self.deliver(room_event(466, cooling_setpoint_mode="home",
+                                      cooling_setpoint_temperature=25.5,
+                                      cooling_setpoint_end_time=None,
+                                      therm_measured_temperature=24.3))
+        self.assertEqual(h.state[MODULE]["room_mode"], "home")
+        self.assertEqual(target.native_value, 25.5)
+        self.assertEqual(climate.native_target_temperature, 25.5)
+        self.assertIsNone(h.state[MODULE]["setpoint_end_time"])
+        await asyncio.sleep(0)
+        self.assertEqual(h.api_calls, api_calls_before)
+        self.assertFalse(h.adapter.diagnostics()["refresh_pending"])
+
+    async def test_known_noop_is_cheap_but_opaque_configured_bns_field_reconciles(self):
+        h = self.harness
+        api_calls_before = list(h.api_calls)
+        await self.deliver(module_event(470, False, False))
+        self.assertEqual(h.adapter.diagnostics()["recent_events"][-1]["refresh"], "no_api_needed")
+        opaque = device_payload(modules=[{"id": MODULE, "opaque_field": True}])
+        await self.deliver(opaque)
+        record = h.adapter.diagnostics()["recent_events"][-1]
+        self.assertEqual(record["reconciliation_reasons"], ["missing_fields"])
+        self.assertTrue(h.adapter.diagnostics()["refresh_pending"])
+        self.assertEqual(h.api_calls, api_calls_before)
+
     async def test_invalid_hmac_and_unauthorized_home_room_and_module_never_publish(self):
         h = self.harness
         baseline = deepcopy(h.state)

@@ -6,7 +6,7 @@ from statistics import median
 from time import perf_counter
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from push_harness import HA_AVAILABLE, PushHarness, load_runtime
 from push_payloads import (
@@ -266,7 +266,7 @@ class PushRuntimeTests(IsolatedAsyncioTestCase):
         async def hook(endpoint, _):
             if endpoint == "setstate":
                 await harness.push(manual_event(11, 24))
-                return 503, None, {}
+                return 403, None, {}
 
         harness.http_hook = hook
         with self.assertRaises(harness.coordinator_module.HomeAssistantError):
@@ -372,21 +372,23 @@ class PushRuntimeTests(IsolatedAsyncioTestCase):
 
         async def hook(endpoint, _):
             if endpoint == "homesdata":
-                return temporary_code, None, {"Retry-After": "1000"}
+                headers = {"Retry-After": "1000"} if temporary_code == 429 else {}
+                return temporary_code, None, headers
 
         await harness.push(manual_event(11, 24))
         harness.http_hook = hook
-        await harness.coordinator.async_refresh_for("periodic")
+        with patch.object(harness.coordinator_module, "async_sleep", AsyncMock()):
+            await harness.coordinator.async_refresh_for("periodic")
         self.assertEqual(harness.state[MODULE]["target_temperature"], 24)
         temporary_code = 429
         await harness.coordinator.async_refresh_for("periodic")
         self.assertEqual(harness.state[MODULE]["target_temperature"], 24)
         await harness.coordinator.async_refresh_for("periodic")
-        self.assertEqual(harness.api_calls, ["homesdata", "homesdata"])
+        self.assertEqual(harness.api_calls, ["homesdata", "homesdata", "homesdata"])
         self.assertGreater(harness.coordinator.guard["until"], harness.coordinator_module.monotonic())
         rows = harness.coordinator.metrics.snapshot()["http_requests"]
         periodic = next(row for row in rows if row["source"] == "periodic")
-        self.assertEqual(periodic["status_codes"], {"503": 1, "429": 1})
+        self.assertEqual(periodic["status_codes"], {"503": 2, "429": 1})
 
     async def test_prolonged_api_failure_marks_unavailable_but_keeps_last_state(self):
         simulated_time = 10_000
@@ -395,7 +397,8 @@ class PushRuntimeTests(IsolatedAsyncioTestCase):
             return simulated_time
 
         harness = await self.start()
-        with patch.object(harness.coordinator_module, "monotonic", clock):
+        with (patch.object(harness.coordinator_module, "monotonic", clock),
+              patch.object(harness.coordinator_module, "async_sleep", AsyncMock())):
             await harness.coordinator.async_refresh_for("periodic")
             await harness.push(manual_event(11, 24))
 

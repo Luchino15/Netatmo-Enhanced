@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.1 — Release candidate
+
+- Localizes climate presets, season and mode states in Italian and English and supplies native icons for thermostat states and schedules.
+- Preserves existing entity identities, state values, OAuth settings and webhook behavior.
+- Documents the reversible migration from the official Netatmo integration and the field checks for stable release, including the preflight window and OAuth renewal.
+
 ## 0.6.0 — Command recovery and cooling Off
 
 - Recovers transient API reads with a bounded retry, respects `Retry-After` and preserves the HTTP 429 cooldown.

@@ -15,6 +15,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
 class EnhancedSchedule(CoordinatorEntity, SelectEntity):
     _attr_has_entity_name = True
     _attr_name = "Selezione programmazione"
+    _attr_translation_key = "schedule"
 
     def __init__(self, coordinator, mid, hid):
         super().__init__(coordinator)

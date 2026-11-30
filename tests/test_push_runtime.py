@@ -95,7 +95,8 @@ class PushRuntimeTests(IsolatedAsyncioTestCase):
         def clock():
             return simulated_time
 
-        with patch.object(harness.coordinator_module, "monotonic", clock):
+        with (patch.object(harness.coordinator_module, "monotonic", clock),
+              patch.object(harness.adapter_module, "monotonic", clock)):
             await harness.push(manual_event(11, 23))
             simulated_time += 2
             await harness.coordinator.async_refresh_for("periodic")
@@ -120,7 +121,8 @@ class PushRuntimeTests(IsolatedAsyncioTestCase):
                 read_started.set()
                 await release_answer.wait()
 
-        with patch.object(harness.coordinator_module, "monotonic", clock):
+        with (patch.object(harness.coordinator_module, "monotonic", clock),
+              patch.object(harness.adapter_module, "monotonic", clock)):
             await harness.push(room_event(11, humidity=53))
             simulated_time += 45
             harness.status["rooms"][0]["humidity"] = 54
@@ -144,7 +146,8 @@ class PushRuntimeTests(IsolatedAsyncioTestCase):
         def clock():
             return simulated_time
 
-        with patch.object(harness.coordinator_module, "monotonic", clock):
+        with (patch.object(harness.coordinator_module, "monotonic", clock),
+              patch.object(harness.adapter_module, "monotonic", clock)):
             await harness.push(room_event(11, humidity=53))
             harness.status["rooms"][0]["humidity"] = 54
             simulated_time += 45
@@ -398,6 +401,7 @@ class PushRuntimeTests(IsolatedAsyncioTestCase):
 
         harness = await self.start()
         with (patch.object(harness.coordinator_module, "monotonic", clock),
+              patch.object(harness.adapter_module, "monotonic", clock),
               patch.object(harness.coordinator_module, "async_sleep", AsyncMock())):
             await harness.coordinator.async_refresh_for("periodic")
             await harness.push(manual_event(11, 24))

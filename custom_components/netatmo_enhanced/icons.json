@@ -1,0 +1,77 @@
+{
+  "entity": {
+    "climate": {
+      "smarther": {
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "schedule": "mdi:calendar-clock",
+              "frost_guard": "mdi:snowflake-thermometer",
+              "manual": "mdi:gesture-tap",
+              "off": "mdi:power"
+            }
+          },
+          "netatmo_setpoint_mode": {
+            "state": {
+              "schedule": "mdi:calendar-clock",
+              "home": "mdi:calendar-clock",
+              "away": "mdi:account-arrow-right",
+              "frost_guard": "mdi:snowflake-thermometer",
+              "hg": "mdi:snowflake-thermometer",
+              "manual": "mdi:gesture-tap",
+              "max": "mdi:rocket-launch",
+              "boost": "mdi:rocket-launch",
+              "off": "mdi:power"
+            }
+          },
+          "temperature_control_mode": {
+            "state": {
+              "heating": "mdi:fire",
+              "cooling": "mdi:snowflake"
+            }
+          },
+          "selected_schedule": {
+            "default": "mdi:calendar-check"
+          }
+        }
+      }
+    },
+    "sensor": {
+      "mode": {
+        "default": "mdi:tune-variant",
+        "state": {
+          "schedule": "mdi:calendar-clock",
+          "home": "mdi:calendar-clock",
+          "away": "mdi:account-arrow-right",
+          "frost_guard": "mdi:snowflake-thermometer",
+          "hg": "mdi:snowflake-thermometer",
+          "manual": "mdi:gesture-tap",
+          "max": "mdi:rocket-launch",
+          "boost": "mdi:rocket-launch",
+          "off": "mdi:power"
+        }
+      },
+      "season": {
+        "default": "mdi:sun-snowflake-variant",
+        "state": {
+          "heating": "mdi:fire",
+          "cooling": "mdi:snowflake"
+        }
+      },
+      "heating_schedule": {
+        "default": "mdi:calendar-clock"
+      },
+      "cooling_schedule": {
+        "default": "mdi:calendar-clock"
+      },
+      "active_schedule": {
+        "default": "mdi:calendar-check"
+      }
+    },
+    "select": {
+      "schedule": {
+        "default": "mdi:calendar-edit"
+      }
+    }
+  }
+}

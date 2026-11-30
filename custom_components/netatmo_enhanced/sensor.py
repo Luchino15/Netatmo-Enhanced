@@ -17,6 +17,9 @@ FIELDS = (
     ("cooling_schedule", "Programmazione raffrescamento", None, None),
     ("active_schedule", "Programmazione attiva", None, None),
 )
+PRESENTATION_FIELDS = frozenset({
+    "season", "mode", "heating_schedule", "cooling_schedule", "active_schedule",
+})
 
 async def async_setup_entry(hass, entry, async_add_entities):
     coordinator = entry.runtime_data
@@ -33,6 +36,8 @@ class EnhancedSensor(CoordinatorEntity, SensorEntity):
         self._attr_unique_id = f"{mid}_{field}"
         if name is not None:
             self._attr_name = name
+        if field in PRESENTATION_FIELDS:
+            self._attr_translation_key = field
         self._attr_device_class = cls
         self._attr_native_unit_of_measurement = unit
         if field in {"current_temperature", "humidity"}:

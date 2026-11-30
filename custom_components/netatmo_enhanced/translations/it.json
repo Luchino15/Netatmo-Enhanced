@@ -35,7 +35,69 @@
     }
   },
   "entity": {
+    "climate": {
+      "smarther": {
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "schedule": "Programmazione",
+              "home": "Programmazione",
+              "away": "Fuori casa",
+              "frost_guard": "Antigelo",
+              "hg": "Antigelo",
+              "manual": "Manuale",
+              "max": "Boost",
+              "boost": "Boost",
+              "off": "Spento"
+            }
+          },
+          "netatmo_setpoint_mode": {
+            "name": "Modalità Netatmo",
+            "state": {
+              "schedule": "Programmazione",
+              "home": "Programmazione",
+              "away": "Fuori casa",
+              "frost_guard": "Antigelo",
+              "hg": "Antigelo",
+              "manual": "Manuale",
+              "max": "Boost",
+              "boost": "Boost",
+              "off": "Spento"
+            }
+          },
+          "temperature_control_mode": {
+            "name": "Stagione",
+            "state": {
+              "heating": "Riscaldamento",
+              "cooling": "Raffrescamento"
+            }
+          },
+          "selected_schedule": {
+            "name": "Programmazione attiva"
+          }
+        }
+      }
+    },
     "sensor": {
+      "mode": {
+        "state": {
+          "schedule": "Programmazione",
+          "home": "Programmazione",
+          "away": "Fuori casa",
+          "frost_guard": "Antigelo",
+          "hg": "Antigelo",
+          "manual": "Manuale",
+          "max": "Boost",
+          "boost": "Boost",
+          "off": "Spento"
+        }
+      },
+      "season": {
+        "state": {
+          "heating": "Riscaldamento",
+          "cooling": "Raffrescamento"
+        }
+      },
       "override_expires_at": {
         "name": "Scadenza regolazione temporanea"
       }

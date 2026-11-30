@@ -21,6 +21,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
 class EnhancedClimate(CoordinatorEntity, ClimateEntity):
     _attr_has_entity_name = True
     _attr_name = None
+    _attr_translation_key = "smarther"
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_target_temperature_step = 0.5
     _enable_turn_on_off_backwards_compatibility = False

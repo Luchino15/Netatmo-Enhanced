@@ -122,10 +122,18 @@ class StandaloneSetupTests(unittest.IsolatedAsyncioTestCase):
                               "modules": [{"id": MODULE, "room_id": ROOM, "type": "BNS"}],
                               "temperature_control_mode": "heating", "therm_mode": "schedule"}]}
         elif path == "/api/homestatus":
-            body = {"home": {"id": HOME, "rooms": [{"id": ROOM, "humidity": 52}],
+            body = {"home": {"id": HOME, "rooms": [{"id": ROOM, "humidity": 52,
+                                                   "therm_setpoint_mode": "home",
+                                                   "therm_setpoint_temperature": 20}],
                              "modules": [{"id": MODULE, "reachable": True}]}}
             if self.next_status_failure is not None:
                 status, self.next_status_failure = self.next_status_failure, None
+        elif path == "/api/setstate":
+            self.assertEqual(kwargs["json"], {"home": {"id": HOME, "rooms": [{
+                "id": ROOM, "therm_setpoint_mode": "manual", "therm_setpoint_temperature": 24,
+            }]}})
+            self.assertEqual(await self.deliver(5, therm_setpoint_mode="manual", therm_setpoint_temperature=24), 200)
+            body = {}
         elif path == "/webhooks/v1" and method == "GET":
             body = [{"url": value} for value in self.remote_urls]
         elif path == "/webhooks/v1" and method == "POST":
@@ -135,8 +143,10 @@ class StandaloneSetupTests(unittest.IsolatedAsyncioTestCase):
         response = None if body is None else {"status": "ok", "body": body}
         yield SimpleNamespace(status=status, headers={}, json=AsyncMock(return_value=response))
 
-    async def deliver(self, sequence, humidity, secret=SECRET):
-        raw = json.dumps(room_event(sequence, humidity=humidity)).encode()
+    async def deliver(self, sequence, humidity=None, secret=SECRET, **fields):
+        if humidity is not None:
+            fields["humidity"] = humidity
+        raw = json.dumps(room_event(sequence, **fields)).encode()
         signature = hmac.digest(secret.encode(), raw, "sha256").hex()
         request = SignedRequest(raw, "offline-test", method="POST",
                                 headers={"X-Netatmo-secret": signature})
@@ -197,6 +207,16 @@ class StandaloneSetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(implementation.client_secret, SECRET)
         self.assertEqual(adapter.registration, "already_registered")
         self.assert_only_registration_reads()
+
+    async def test_existing_climate_action_works_without_other_integrations(self):
+        entry = self.create_entry()
+        await self.setup(entry)
+        climate = next(entity for entity in self.entities if entity.unique_id == f"{MODULE}_climate")
+        self.assertEqual({item.domain for item in self.hass.config_entries.async_entries()}, {DOMAIN})
+        self.api_calls.clear()
+        await climate.async_set_temperature(temperature=24)
+        self.assertEqual(climate.native_target_temperature, 24)
+        self.assertEqual([call[1] for call in self.api_calls], ["/api/setstate"])
 
     async def test_renewal_uses_personal_app_and_preserves_callback_and_scope(self):
         entry = self.create_entry()

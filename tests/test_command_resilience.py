@@ -9,7 +9,7 @@ from unittest.mock import patch
 from aiohttp import ClientConnectionError
 
 from push_harness import HA_AVAILABLE, PushHarness, load_runtime
-from push_payloads import MODULE, room_event, schedule_event, season_event
+from push_payloads import MODULE, heating_mode_event, room_event, schedule_event, season_event
 
 
 WRITE = "setstate"
@@ -221,6 +221,40 @@ class CommandResilienceTests(IsolatedAsyncioTestCase):
         await self.coordinator.async_refresh_for("periodic")
         self.assertEqual(self.harness.api_calls, READ + [WRITE])
         self.assertEqual(self.coordinator.cloud_diagnostics()["api_recovery"]["writes_verified_after_error"], 1)
+
+    async def test_setthermmode_503_confirms_preset_without_repeating_write(self):
+        await self.start()
+
+        async def hook(endpoint, kwargs):
+            if endpoint == "setthermmode":
+                self.assertEqual(kwargs["data"]["mode"], "away")
+                self.assertEqual(await self.harness.push(heating_mode_event("away")), 200)
+                return 503, None, {}
+
+        self.harness.http_hook = hook
+        await self.command("preset", "away")
+        self.assertEqual(self.harness.api_calls, READ + ["setthermmode"])
+        self.assertEqual(self.state["home_mode"], "away")
+        self.assertEqual(self.coordinator.cloud_diagnostics()["api_recovery"]["write_retries_avoided"], 1)
+
+    async def test_setthermmode_503_preserves_verified_two_stage_return(self):
+        await self.start()
+        self.harness.home["therm_mode"] = "away"
+        self.harness.status["rooms"][0].update(therm_setpoint_mode="manual", therm_setpoint_temperature=22)
+
+        async def hook(endpoint, kwargs):
+            if endpoint == "setthermmode":
+                self.assertEqual(kwargs["data"]["mode"], "schedule")
+                self.harness.home["therm_mode"] = "schedule"
+                return 503, None, {}
+            if endpoint == WRITE:
+                self.assertEqual(self.written_room(kwargs)["therm_setpoint_mode"], "home")
+                await self.room_push(101, therm_setpoint_mode="home", therm_setpoint_temperature=19)
+
+        self.harness.http_hook = hook
+        await self.command("preset", "schedule")
+        self.assertEqual(self.harness.api_calls, READ + ["setthermmode"] + READ + [WRITE])
+        self.assertEqual((self.state["home_mode"], self.state["room_mode"]), ("schedule", "home"))
 
     async def test_applied_ambiguous_write_reconciles_without_duplicate(self):
         await self.start()

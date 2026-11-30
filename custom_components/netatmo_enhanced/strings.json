@@ -35,7 +35,69 @@
     }
   },
   "entity": {
+    "climate": {
+      "smarther": {
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "schedule": "Schedule",
+              "home": "Schedule",
+              "away": "Away",
+              "frost_guard": "Frost protection",
+              "hg": "Frost protection",
+              "manual": "Manual",
+              "max": "Boost",
+              "boost": "Boost",
+              "off": "Off"
+            }
+          },
+          "netatmo_setpoint_mode": {
+            "name": "Netatmo mode",
+            "state": {
+              "schedule": "Schedule",
+              "home": "Schedule",
+              "away": "Away",
+              "frost_guard": "Frost protection",
+              "hg": "Frost protection",
+              "manual": "Manual",
+              "max": "Boost",
+              "boost": "Boost",
+              "off": "Off"
+            }
+          },
+          "temperature_control_mode": {
+            "name": "Season",
+            "state": {
+              "heating": "Heating",
+              "cooling": "Cooling"
+            }
+          },
+          "selected_schedule": {
+            "name": "Active schedule"
+          }
+        }
+      }
+    },
     "sensor": {
+      "mode": {
+        "state": {
+          "schedule": "Schedule",
+          "home": "Schedule",
+          "away": "Away",
+          "frost_guard": "Frost protection",
+          "hg": "Frost protection",
+          "manual": "Manual",
+          "max": "Boost",
+          "boost": "Boost",
+          "off": "Off"
+        }
+      },
+      "season": {
+        "state": {
+          "heating": "Heating",
+          "cooling": "Cooling"
+        }
+      },
       "override_expires_at": {
         "name": "Temporary override expiry"
       }

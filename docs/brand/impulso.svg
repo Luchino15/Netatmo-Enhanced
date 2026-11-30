@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="title">
+  <title id="title">Impulso · Netatmo Enhanced</title>
+  <rect x="6" y="6" width="116" height="116" rx="27" fill="none" stroke="#19324B" stroke-width="12"/>
+  <path d="M27 66h16l10-21 16 35" fill="none" stroke="#BC472D" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="m69 80 10-14h20m-9-9 9 9-9 9" fill="none" stroke="#007984" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M57 97h14" fill="none" stroke="#19324B" stroke-width="7" stroke-linecap="round"/>
+</svg>

@@ -1,6 +1,8 @@
 """Pure, read-only interpretation of the Netatmo API responses."""
 from math import isfinite
 
+COOLING_TARGET_NEEDS_REPORT = "cooling_target_needs_report"
+
 def objects(value):
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
@@ -62,6 +64,7 @@ def snapshot(topology, status, room, module):
             f"{schedule_season}_schedule_names": schedule_names(topology, kind),
             f"{schedule_season}_schedule_options": schedule_options(topology, kind),
         })
+    state[COOLING_TARGET_NEEDS_REPORT] = state["cooling_setpoint_mode"] == "off"
     return project(state)
 
 
@@ -77,9 +80,10 @@ def project(state):
     target = state.get(f"{prefix}_setpoint_temperature")
     expiry = state.get(f"{prefix}_setpoint_end_time")
     boost = room_mode == "max"
-    if boost:
+    cooling_off = season == "cooling" and mode == "off"
+    if boost or cooling_off or (season == "cooling" and state.get(COOLING_TARGET_NEEDS_REPORT)):
         target = None
-    if boost != bool(state.get(f"{prefix}_end_time_is_boost")):
+    if cooling_off or boost != bool(state.get(f"{prefix}_end_time_is_boost")):
         expiry = None
     return {
         **state,

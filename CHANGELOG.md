@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 — Command recovery and cooling Off
+
+- Recovers transient API reads with a bounded retry, respects `Retry-After` and preserves the HTTP 429 cooldown.
+- Verifies uncertain write outcomes before considering a single resend of supported commands. Reuses a recent verified snapshot for Cloud Push command preflight when eligible.
+- Applies authenticated cooling Off events with a cleared target and override expiry. Reconciles uncertain fields and genuine topology changes.
+- Adds session and API recovery diagnostics and instructions for reversible standalone testing and Marketplace rollback.
+- Packages the original Quadrante icon and wordmark for Home Assistant and Marketplace.
+
 ## 0.5.0 — Experimental Smarther controls
 
 - Recognizes heating Boost reported by Smarther, including a null target temperature and the device’s override expiry.

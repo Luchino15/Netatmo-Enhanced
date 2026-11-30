@@ -1,7 +1,8 @@
 """Independent API client with serialized, verified commands."""
+from asyncio import sleep as async_sleep
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta, timezone
 from email.utils import parsedate_to_datetime
 from time import monotonic
 import asyncio
@@ -16,8 +17,8 @@ from .commands import (
     BOOST_DURATIONS, DEADLINE_TOLERANCE_SECONDS, SEASON_PREFIX, command, confirmed,
     requested_duration,
 )
-from .cloud_push import PushState
-from .model import discover, project, snapshot
+from .cloud_push import PushState, home_identity
+from .model import COOLING_TARGET_NEEDS_REPORT, discover, project, snapshot
 from .telemetry import ApiMetrics, ControlHistory, elapsed_ms, utc_now
 from .webhook_core import API_URL, MIN_REFRESH_SECONDS
 
@@ -26,17 +27,41 @@ POLL_SECONDS = 600
 PUSH_API_GRACE_SECONDS = 30
 API_FAILURE_GRACE_SECONDS = 2 * POLL_SECONDS
 COMMAND_PUSH_WAIT_SECONDS = 3
+READ_RETRY_DELAY_SECONDS = 2
+READ_RETRY_MAX_WAIT_SECONDS = 8
+COMMAND_RETRY_DELAY_SECONDS = 2
+COMMAND_CACHE_SECONDS = 60
+TRANSIENT_STATUSES = {502, 503, 504}
+READ_ENDPOINTS = {"homesdata", "homestatus"}
+CONTROL_FIELDS = ("room_id", "season", "home_mode", "room_mode", "target_temperature",
+                  "setpoint_end_time", "active_schedule_id", "reachable")
 NEW_COMMANDS = {"boost", "stop_boost", "cycle_boost", "power_off", "temperature_duration"}
-DEADLINE_PARTNERS = {
+PUSH_PARTNERS = {
     f"{prefix}_{first}": f"{prefix}_{second}"
     for prefix in SEASON_PREFIX.values()
     for first, second in (("setpoint_end_time", "end_time_is_boost"), ("end_time_is_boost", "setpoint_end_time"))
 }
+PUSH_PARTNERS.update({COOLING_TARGET_NEEDS_REPORT: "cooling_setpoint_temperature",
+                      "cooling_setpoint_temperature": COOLING_TARGET_NEEDS_REPORT})
 _UNVERIFIED = object()
 
 
 class TemporaryApiError(UpdateFailed):
     """A failed request that can be retried without reauthenticating."""
+
+    def __init__(self, message, *, retryable=False, uncertain=False, retry_at=0):
+        super().__init__(message)
+        self.retryable = retryable
+        self.uncertain = uncertain
+        self.retry_at = retry_at
+
+
+class CommandRetryAborted(Exception):
+    """The observed state changed while the resend was waiting to start."""
+
+
+class CommandCacheExpired(Exception):
+    """A cached preflight lost its validity before the write was sent."""
 
 
 @dataclass
@@ -62,6 +87,14 @@ class CommandObservation:
     minutes: int | None = None
     deadline: int | None = None
     label: str | None = None
+    intent: object = None
+    initial_control: dict = field(default_factory=dict)
+    control_changed: bool = False
+    retrying: bool = False
+    resend_sent: bool = False
+    uncertain: bool = False
+    cached_preflight: bool = False
+    stream_epoch: int = 0
 
     def matches(self, state):
         return (_same_device(self.before, state) and state.get("reachable") is not False
@@ -72,20 +105,31 @@ class CommandObservation:
 def _same_device(first, second):
     return all(first.get(key) == second.get(key) for key in ("home_id", "room_id"))
 
-def retry_delay(header):
+
+def retry_after_seconds(header):
     try:
         value = float(header)
         if value >= 0 and value < float("inf"):
-            return max(900, value)
+            return value
     except (ValueError, TypeError):
         pass
     try:
         value = parsedate_to_datetime(header)
         if value.tzinfo is None:
             value = value.replace(tzinfo=timezone.utc)
-        return max(900, (value-datetime.now(timezone.utc)).total_seconds())
+        return max(0, (value - utc_now()).total_seconds())
     except (ValueError, TypeError, OverflowError, AttributeError):
-        return 900
+        return None
+
+
+def retry_delay(header):
+    return max(900, retry_after_seconds(header) or 0)
+
+
+def _home_controls(data, home):
+    return {mid: tuple(state.get(field) for field in CONTROL_FIELDS)
+            for mid, state in data.items() if state.get("home_id") == home}
+
 
 class EnhancedCoordinator(DataUpdateCoordinator):
     def __init__(self, hass, entry, oauth):
@@ -100,6 +144,7 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         self._refresh_requests = {}
         self._active_refreshes = {}
         self.cloud_push = False
+        self._push_epoch = 0
         self._push = PushState()
         self._push_revision = 0
         self._push_fields = {}
@@ -113,6 +158,11 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         self._poll_handle = None
         self._poll_task = None
         self._command_observation = None
+        self._command_intents = {}
+        self._cache_requires_sync = False
+        self._recovery = Counter()
+        self._started_at = utc_now().isoformat()
+        self._started_clock = monotonic()
         self._controls = ControlHistory()
         self._known_boosts = {}
 
@@ -121,6 +171,7 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         if self.cloud_push == enabled:
             return
         self.cloud_push = enabled
+        self._push_epoch += 1
         if enabled:
             self._async_unsub_refresh()
             self._push = PushState()
@@ -184,7 +235,8 @@ class EnhancedCoordinator(DataUpdateCoordinator):
                         )
                     else:
                         observation.revision = self._push_revision
-            self._observe_command(result)
+        if self._command_observation is not None:
+            self._observe_command(payload, result)
         if result.changed:
             stamp = utc_now()
             self._last_push = stamp.isoformat()
@@ -194,11 +246,15 @@ class EnhancedCoordinator(DataUpdateCoordinator):
             self.async_update_listeners()
         return result
 
-    def _observe_command(self, result):
+    def _observe_command(self, payload, result):
         pending = self._command_observation
         if pending is None or not pending.armed:
             return
         fields = result.accepted.get(pending.mid, set())
+        home = pending.before["home_id"]
+        if ((result.reasons and home_identity(payload) == (home, None))
+                or (result.changed and _home_controls(result.data, home) != pending.initial_control)):
+            pending.control_changed = True
         pending.observed.update(fields)
         state = result.data.get(pending.mid, {})
         if not pending.matches(state):
@@ -219,6 +275,10 @@ class EnhancedCoordinator(DataUpdateCoordinator):
             "poll_disabled_in_home_assistant": self.config_entry.pref_disable_polling,
             "api_push_grace_seconds": PUSH_API_GRACE_SECONDS,
             "controls": self._controls.snapshot(),
+            "started_at_utc": self._started_at,
+            "uptime_seconds": round(max(0, monotonic() - self._started_clock), 3),
+            "api_recovery": {**self._recovery,
+                             "transient_wait_seconds": round(max(0, self.guard.get("transient_until", 0) - monotonic()), 3)},
         }
 
     async def async_refresh_for(self, source, timing=None):
@@ -238,6 +298,7 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         source, timing = self._refresh_requests.get(task, (default, {}))
         if source == "webhook":
             ready_at = max(self.guard.get("until", 0),
+                           self.guard.get("transient_until", 0),
                            self.guard.get("refresh_started", -float("inf")) + MIN_REFRESH_SECONDS)
             remaining = ready_at - monotonic()
             if remaining > 0:
@@ -274,6 +335,7 @@ class EnhancedCoordinator(DataUpdateCoordinator):
                     timing["failure_reason"] = (
                         "cancelled" if outcome == "cancelled" else
                         "api_cooldown" if self.guard.get("until", 0) > completed else
+                        "retry_after" if self.guard.get("transient_until", 0) > completed else
                         timing.get("last_http_failure", "coordinator_update_failed")
                     )
                 self._last_api_outcome = outcome
@@ -281,9 +343,24 @@ class EnhancedCoordinator(DataUpdateCoordinator):
                 self.metrics.update(source, outcome)
 
     async def _read(self, endpoint, params=None):
-        payload = await self._request(endpoint, params=params)
+        retried = False
+        try:
+            payload = await self._request(endpoint, params=params)
+        except TemporaryApiError as error:
+            if not error.retryable:
+                raise
+            delay = max(READ_RETRY_DELAY_SECONDS, error.retry_at - monotonic())
+            if delay > READ_RETRY_MAX_WAIT_SECONDS:
+                self._recovery["read_retries_deferred"] += 1
+                raise
+            await async_sleep(delay)
+            self._recovery["read_retries"] += 1
+            payload = await self._request(endpoint, params=params)
+            retried = True
         if not isinstance(payload.get("body"), dict):
             raise UpdateFailed(f"Netatmo {endpoint}: unexpected response")
+        if retried:
+            self._recovery["read_retries_succeeded"] += 1
         return payload["body"]
 
     def _record_rate_limit(self, header):
@@ -298,6 +375,8 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         async with self.lock:
             if self.guard.get("until", 0) > monotonic():
                 return 429, None
+            if self.guard.get("transient_until", 0) > monotonic():
+                return 503, None
             await self.oauth.async_ensure_token_valid()
             kwargs = {"json": body} if method == "POST" else {}
             status, payload, rate_limit = await self._http_json(
@@ -305,7 +384,18 @@ class EnhancedCoordinator(DataUpdateCoordinator):
             )
             if status == 429:
                 self._record_rate_limit(rate_limit)
+            elif status in TRANSIENT_STATUSES:
+                self._record_retry_after(rate_limit)
             return status, payload
+
+    def _record_retry_after(self, header):
+        delay = retry_after_seconds(header)
+        if delay is not None:
+            self.guard["transient_until"] = max(self.guard.get("transient_until", 0), monotonic() + delay)
+        return self.guard.get("transient_until", 0)
+
+    def _api_wait_remaining(self):
+        return max(0, max(self.guard.get("until", 0), self.guard.get("transient_until", 0)) - monotonic())
 
     async def _http_json(self, method, url, endpoint, source, timeout, **kwargs):
         """Count calls that reach the HTTP client, even without a response."""
@@ -357,18 +447,22 @@ class EnhancedCoordinator(DataUpdateCoordinator):
                 )
 
     async def _request(self, endpoint, params=None, form=None, json_body=None):
-        if endpoint not in {"homesdata", "homestatus", "setstate", "setthermmode", "switchhomeschedule"}:
+        if endpoint not in READ_ENDPOINTS | {"setstate", "setthermmode", "switchhomeschedule"}:
             raise ValueError("Unsupported endpoint")
+        writing = endpoint not in READ_ENDPOINTS
         async with self.lock:
             remaining = self.guard.get("until", 0)-monotonic()
             if remaining > 0:
                 raise TemporaryApiError(f"Netatmo API cooldown: {int(remaining)+1} seconds")
+            retry_at = self.guard.get("transient_until", 0)
+            if retry_at > monotonic():
+                raise TemporaryApiError("Netatmo API temporarily unavailable (Retry-After)", retry_at=retry_at)
             await self.oauth.async_ensure_token_valid()
             source, _ = self._active_refreshes.get(asyncio.current_task(), ("command", None))
             # A notification received while waiting for the lock or OAuth is
             # unrelated to this write. Arm only at the HTTP send boundary.
             pending = self._command_observation
-            if pending is not None and not pending.armed and endpoint not in {"homesdata", "homestatus"}:
+            if pending is not None and writing:
                 endpoint, form, json_body = self._arm_command(pending)
             try:
                 path = f"/api/{endpoint}"
@@ -377,14 +471,23 @@ class EnhancedCoordinator(DataUpdateCoordinator):
                     params=params, data=form, json=json_body,
                 )
             except (ClientError, TimeoutError, ValueError):
-                raise TemporaryApiError(f"Netatmo {endpoint}: network or invalid JSON") from None
+                raise TemporaryApiError(f"Netatmo {endpoint}: network or invalid JSON",
+                                        retryable=True, uncertain=writing) from None
             if status == 429:
                 delay = self._record_rate_limit(rate_limit)
                 raise TemporaryApiError(f"Netatmo API rate limit: cooldown {int(delay)} seconds")
             if status == 401:
                 raise ConfigEntryAuthFailed("Netatmo authorization expired")
             if status >= 500:
-                raise TemporaryApiError(f"Netatmo {endpoint}: HTTP {status}")
+                retryable = status in TRANSIENT_STATUSES
+                retry_at = self._record_retry_after(rate_limit) if retryable else 0
+                raise TemporaryApiError(f"Netatmo {endpoint}: HTTP {status}", retryable=retryable,
+                                        uncertain=writing, retry_at=retry_at)
+            if writing and 200 <= status < 300 and (
+                status != 200 or not isinstance(payload, dict)
+                or (payload.get("status") is None and not payload.get("error"))
+            ):
+                raise TemporaryApiError(f"Netatmo {endpoint}: incomplete write response", uncertain=True)
             if status != 200:
                 raise UpdateFailed(f"Netatmo {endpoint}: HTTP {status}")
             if not isinstance(payload, dict) or payload.get("error") or payload.get("status") not in (None, "ok"):
@@ -400,7 +503,7 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         try:
             fresh = await self._read_snapshots()
         except TemporaryApiError:
-            if (self.cloud_push and self.last_update_success and self.data and self._last_api_clock is not None
+            if (self.last_update_success and self.data and self._last_api_clock is not None
                     and start - self._last_api_clock < API_FAILURE_GRACE_SECONDS):
                 timing["retained_push_data"] = True
                 self._push_counts["api_failures_retaining_data"] += 1
@@ -408,7 +511,12 @@ class EnhancedCoordinator(DataUpdateCoordinator):
             raise
         self._last_api_clock = monotonic()
         self._last_api = utc_now().isoformat()
+        self._cache_requires_sync = False
         self._last_raw_api = fresh
+        pending = self._command_observation
+        if (pending is not None and pending.armed
+                and _home_controls(fresh, pending.before["home_id"]) != pending.initial_control):
+            pending.control_changed = True
         if self.cloud_push or self._push_revision != revision:
             fresh = self._merge_api_push(fresh, revision, start, source)
         else:
@@ -462,8 +570,8 @@ class EnhancedCoordinator(DataUpdateCoordinator):
                 if key in {"boiler_status", "cooler_status"}:
                     overlay.update(boiler_status=old.get("boiler_status"),
                                    cooler_status=old.get("cooler_status"))
-                if key in DEADLINE_PARTNERS:
-                    partner = DEADLINE_PARTNERS[key]
+                if key in PUSH_PARTNERS:
+                    partner = PUSH_PARTNERS[key]
                     overlay[partner] = old.get(partner)
                 protected.add(identity)
             else:
@@ -508,85 +616,75 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         _LOGGER.debug("Update (homesdata + homestatus): %s Smarther device(s)", len(result))
         return result
 
-    async def async_command(self, mid, kind, value):
-        old = (self.data or {}).get(mid, {})
-        is_new_auto = (kind == "preset" and value == "schedule"
-                       and (old.get("season") == "cooling" or old.get("room_mode") == "max"))
-        if getattr(self, "cloud_push", False) or kind in NEW_COMMANDS or is_new_auto:
-            await self._async_push_command(mid, kind, value)
-            return
-        async with self.command_lock:
-            old = (self.data or {}).get(mid, {})
-            if not self.last_update_success or not old:
-                raise HomeAssistantError("Dati non disponibili: aggiorna prima il termostato")
-            expected_season = old.get("season")
-            await self.async_refresh_for("command")
-            fresh = (self.data or {}).get(mid, {})
-            if not self.last_update_success or not fresh or fresh.get("season") != expected_season:
-                raise HomeAssistantError("Stato o stagione cambiati: controlla i valori e riprova")
-            if not SCOPES.issubset(token_scopes(self.oauth.token)):
-                raise HomeAssistantError("Permessi di scrittura mancanti: riautenticare l'integrazione")
-            try:
-                endpoint, form, body = command(fresh, kind, value)
-                result = await self._request(endpoint, form=form, json_body=body)
-            except (UpdateFailed, ValueError, ConfigEntryAuthFailed) as exc:
-                raise HomeAssistantError(str(exc)) from exc
-            response_body = result.get("body")
-            if result.get("status") != "ok" or (isinstance(response_body, dict) and response_body.get("errors")):
-                raise HomeAssistantError("Netatmo non ha confermato il comando")
-            await asyncio.sleep(3)
-            await self.async_refresh_for("command")
-            after = (self.data or {}).get(mid, {})
-            # A global preset can coexist with a room override. Only after
-            # confirming the home has returned to schedule, clear that override.
-            # Never repeat the same command or continue after a failed refresh.
-            if (kind == "preset" and value == "schedule" and endpoint == "setthermmode"
-                    and self.last_update_success and after.get("season") == expected_season
-                    and after.get("home_mode") in {"home", "schedule"}
-                    and after.get("room_mode") == "manual"
-                    and after.get("reachable") is not False
-                    and after.get("home_id") == fresh.get("home_id")
-                    and after.get("room_id") == fresh.get("room_id")):
-                try:
-                    second_endpoint, form, body = command(after, kind, value)
-                    result = await self._request(second_endpoint, form=form, json_body=body)
-                except (UpdateFailed, ValueError, ConfigEntryAuthFailed) as exc:
-                    raise HomeAssistantError(str(exc)) from exc
-                response_body = result.get("body")
-                if result.get("status") != "ok" or (isinstance(response_body, dict) and response_body.get("errors")):
-                    raise HomeAssistantError("Programmazione casa ripristinata, ma annullamento manuale non confermato")
-                await asyncio.sleep(3)
-                await self.async_refresh_for("command")
-            if not self.last_update_success or not confirmed(fresh, (self.data or {}).get(mid, {}), kind, value):
-                raise HomeAssistantError("Comando accettato dalle API, ma stato non ancora confermato. Controlla l'app e aggiorna i dati; non ripetere subito il comando.")
+    @callback
+    def _command_can_use_cache(self, state):
+        adapter = getattr(self, "webhook_v1", None)
+        return (self.cloud_push and adapter is not None and adapter.command_cache_ready
+                and COMMAND_CACHE_SECONDS > 0 and not self._cache_requires_sync
+                and self.last_update_success and self._last_api_outcome == "success"
+                and self._last_api_clock is not None
+                and 0 <= monotonic() - self.guard.get("refresh_started", self._last_api_clock) <= COMMAND_CACHE_SECONDS
+                and not self._api_wait_remaining()
+                and state.get("reachable") is True and state.get("season") in SEASON_PREFIX
+                and state.get("home_mode") is not None and state.get("room_mode") is not None)
 
-    async def _async_push_command(self, mid, kind, value):
-        async with self.command_lock:
-            old = (self.data or {}).get(mid, {})
-            if not self.last_update_success or not old:
-                raise HomeAssistantError("Dati non disponibili: aggiorna prima il termostato")
+    async def async_command(self, mid, kind, value):
+        state = (self.data or {}).get(mid, {})
+        if not state:
+            raise HomeAssistantError("Dati non disponibili: aggiorna prima il termostato")
+        home = state["home_id"]
+        intent = object()
+        self._command_intents[home] = intent
+        try:
+            async with self.command_lock:
+                try:
+                    await self._execute_command(mid, home, kind, value, intent)
+                except CommandCacheExpired:
+                    await self._execute_command(mid, home, kind, value, intent, allow_cache=False)
+        finally:
+            if self._command_intents.get(home) is intent:
+                del self._command_intents[home]
+
+    async def _execute_command(self, mid, home, kind, value, intent, *, allow_cache=True):
+        old = (self.data or {}).get(mid, {})
+        if not self.last_update_success or old.get("home_id") != home:
+            raise HomeAssistantError("Dati non disponibili: aggiorna prima il termostato")
+        before = old
+        cached = allow_cache and self._command_can_use_cache(old)
+        if not cached:
             timing = {}
             await self.async_refresh_for("command", timing)
             before = (self.data or {}).get(mid, {})
-            if (timing.get("outcome") != "success" or not _same_device(old, before)
-                    or before.get("season") != old.get("season")):
+            if timing.get("outcome") != "success":
+                raise HomeAssistantError(
+                    "Netatmo non raggiungibile: verifica iniziale non riuscita",
+                    translation_domain=DOMAIN, translation_key="command_preflight_failed",
+                )
+            if not _same_device(old, before) or before.get("season") != old.get("season"):
                 raise HomeAssistantError("Stato o stagione cambiati: controlla i valori e riprova")
 
-            label = kind if kind in NEW_COMMANDS else None
-            if kind == "preset" and value == "schedule" and before.get("season") == "cooling":
-                label = "cooling_auto"
-            if kind == "cycle_boost":
-                kind, value = self._next_boost(mid, before)
-            after, raw, endpoint = await self._write_and_verify(
-                mid, before, kind, value, label=label,
-                preserve_manual_override=label in {"cycle_boost", "stop_boost"},
+        label = kind if kind in NEW_COMMANDS else None
+        if kind == "preset" and value == "schedule" and before.get("season") == "cooling":
+            label = "cooling_auto"
+        if kind == "cycle_boost":
+            kind, value = self._next_boost(mid, before)
+        after, raw, endpoint = await self._write_and_verify(
+            mid, before, kind, value, intent=intent, label=label, cached_preflight=cached,
+            preserve_manual_override=label in {"cycle_boost", "stop_boost"},
+        )
+        if (kind == "preset" and value == "schedule" and endpoint == "setthermmode"
+                and self._needs_room_return(before, after, raw)
+                and self._command_intents.get(home) is intent):
+            after, _, _ = await self._write_and_verify(
+                mid, after, kind, value, intent=intent, preserve_manual_override=True,
             )
-            if (kind == "preset" and value == "schedule" and endpoint == "setthermmode"
-                    and self._needs_room_return(before, after, raw)):
-                after, _, _ = await self._write_and_verify(mid, after, kind, value, preserve_manual_override=True)
-            if not after or (kind == "preset" and not confirmed(before, after, kind, value)):
-                self._push_counts["commands_unconfirmed"] += 1
-                raise HomeAssistantError("Comando accettato dalle API, ma stato non ancora confermato. Controlla l'app e aggiorna i dati; non ripetere subito il comando.")
+        if not after or (kind == "preset" and not confirmed(before, after, kind, value)):
+            self._push_counts["commands_unconfirmed"] += 1
+            self._cache_requires_sync = True
+            raise HomeAssistantError(
+                "Esito del comando non confermato. Controlla lo Smarther o l'app prima di ripeterlo.",
+                translation_domain=DOMAIN, translation_key="command_unconfirmed",
+            )
 
     @staticmethod
     def _boost_context(state):
@@ -622,29 +720,47 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         current = (self.data or {}).get(pending.mid, {})
         if not SCOPES.issubset(token_scopes(self.oauth.token)):
             raise HomeAssistantError("Permessi di scrittura mancanti: riautenticare l'integrazione")
+        if pending.retrying:
+            if not self._can_resend(pending):
+                raise CommandRetryAborted
+            pending.resend_sent = True
+            self._recovery["write_retries"] += 1
+            return pending.request
         if (not _same_device(pending.before, current)
                 or current.get("season") != pending.before.get("season")
                 or (pending.preserve_manual_override
-                    and not self._same_override(pending.before, current))
+                    and (not self._same_override(pending.before, current)
+                         or self._command_intents.get(current["home_id"]) is not pending.intent))
                 or command(current, pending.kind, pending.value, deadline=pending.deadline) != pending.request):
             raise HomeAssistantError("Stato o stagione cambiati: controlla i valori e riprova")
+        if pending.cached_preflight:
+            if pending.stream_epoch != self._push_epoch or not self._command_can_use_cache(current):
+                raise CommandCacheExpired
+            self._recovery["command_preflights_skipped"] += 1
+            self._recovery["command_preflight_requests_avoided"] += 1 + len({
+                state["home_id"] for state in self.data.values()
+            })
         if pending.minutes is not None:
             pending.deadline = int(utc_now().timestamp()) + pending.minutes * 60
             pending.request = command(current, pending.kind, pending.value, deadline=pending.deadline)
+        pending.initial_control = _home_controls(self.data, current["home_id"])
+        pending.stream_epoch = self._push_epoch
         pending.armed = True
         return pending.request
 
-    async def _write_and_verify(self, mid, before, kind, value, *, preserve_manual_override=False, label=None):
+    async def _write_and_verify(self, mid, before, kind, value, *, intent, preserve_manual_override=False,
+                                label=None, cached_preflight=False):
         try:
             minutes = requested_duration(kind, value)
             deadline = int(utc_now().timestamp()) + minutes * 60 if minutes is not None else None
             request = command(before, kind, value, deadline=deadline)
         except ValueError as exc:
             raise HomeAssistantError(str(exc)) from exc
-        endpoint, form, body = request
+        endpoint = request[0]
         pending = CommandObservation(mid, before, kind, value, request,
                                      preserve_manual_override=preserve_manual_override,
-                                     minutes=minutes, deadline=deadline, label=label)
+                                     minutes=minutes, deadline=deadline, label=label, intent=intent,
+                                     cached_preflight=cached_preflight, stream_epoch=self._push_epoch)
         prefix = SEASON_PREFIX[before["season"]]
         if kind in {"temperature", "temperature_duration"}:
             pending.required = {f"{prefix}_setpoint_mode", f"{prefix}_setpoint_temperature"}
@@ -657,51 +773,144 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         else:
             pending.required = {f"{prefix}_setpoint_mode" if endpoint == "setstate" else "therm_mode"}
         self._command_observation = pending
+        proof = None
         try:
-            try:
-                result = await self._request(endpoint, form=form, json_body=body)
-            except (UpdateFailed, ValueError, ConfigEntryAuthFailed) as exc:
-                raise HomeAssistantError(str(exc)) from exc
-            response_body = result.get("body")
-            if result.get("status") != "ok" or (isinstance(response_body, dict) and response_body.get("errors")):
-                raise HomeAssistantError("Netatmo non ha confermato il comando")
-            if self.cloud_push:
-                try:
-                    async with asyncio.timeout(COMMAND_PUSH_WAIT_SECONDS):
-                        await pending.ready.wait()
-                except TimeoutError:
-                    pass
-            else:
-                await asyncio.sleep(COMMAND_PUSH_WAIT_SECONDS)
-            after = (self.data or {}).get(mid, {})
-            if pending.ready.is_set() and pending.matches(after):
-                self._verified_command(pending, after, "push")
-                return after, {}, endpoint
-
-            self._push_counts["command_api_verifications"] += 1
-            timing = {}
-            await self.async_refresh_for("command", timing)
-            after = (self.data or {}).get(mid, {})
-            raw = self._last_raw_api.get(mid, {})
-            if pending.ready.is_set() and pending.matches(after):
-                self._verified_command(pending, after, "push")
-                return after, {}, endpoint
-            if (timing.get("outcome") == "success" and _same_device(before, after)
-                    and _same_device(before, raw) and after.get("reachable") is not False
-                    and raw.get("reachable") is not False):
-                if (confirmed(before, raw, kind, value, deadline=pending.deadline)
-                        and confirmed(before, after, kind, value, deadline=pending.deadline)):
-                    self._verified_command(pending, after, "api")
-                    return after, raw, endpoint
-                if kind == "preset" and value == "schedule" and endpoint == "setthermmode":
-                    return after, raw, endpoint
+            error = await self._send_command(pending)
+            after, raw, proof = await self._verify_write(pending, COMMAND_PUSH_WAIT_SECONDS)
+            if error is not None and not proof:
+                after, raw, proof = await self._recover_write(pending, error, raw)
+            if proof:
+                if proof != "intermediate":
+                    self._verified_command(pending, after, proof)
+                if pending.uncertain:
+                    self._recovery["writes_verified_after_error"] += 1
+                    if not pending.resend_sent:
+                        self._recovery["write_retries_avoided"] += 1
+                if pending.resend_sent:
+                    self._recovery["write_retries_confirmed"] += 1
+                return after, raw, endpoint
+            if pending.uncertain:
+                self._recovery["writes_unresolved_after_error"] += 1
             self._controls.command(pending.label, "unconfirmed", minutes=pending.minutes)
             return {}, {}, endpoint
         except HomeAssistantError:
             self._controls.command(pending.label, "failed", minutes=pending.minutes)
             raise
         finally:
+            if pending.uncertain and not proof:
+                self._cache_requires_sync = True
             self._command_observation = None
+
+    async def _send_command(self, pending):
+        endpoint, form, body = pending.request
+        try:
+            result = await self._request(endpoint, form=form, json_body=body)
+        except TemporaryApiError as error:
+            if not error.uncertain:
+                raise HomeAssistantError(str(error)) from error
+            pending.uncertain = True
+            self._cache_requires_sync = True
+            self._recovery["ambiguous_write_responses"] += 1
+            return error
+        except (UpdateFailed, ValueError, ConfigEntryAuthFailed, ClientError, TimeoutError) as error:
+            raise HomeAssistantError("Netatmo ha rifiutato il comando o l'accesso non è disponibile") from error
+        response_body = result.get("body")
+        if result.get("status") != "ok" or (isinstance(response_body, dict) and response_body.get("errors")):
+            raise HomeAssistantError("Netatmo non ha confermato il comando")
+        return None
+
+    def _confirmed_push(self, pending):
+        after = (self.data or {}).get(pending.mid, {})
+        return after if pending.ready.is_set() and pending.matches(after) else None
+
+    async def _verify_write(self, pending, wait):
+        if self.cloud_push:
+            try:
+                async with asyncio.timeout(wait):
+                    await pending.ready.wait()
+            except TimeoutError:
+                pass
+        elif wait:
+            await async_sleep(wait)
+        if after := self._confirmed_push(pending):
+            return after, {}, "push"
+        delay = self._api_wait_remaining()
+        if pending.uncertain and 0 < delay <= READ_RETRY_MAX_WAIT_SECONDS:
+            await async_sleep(delay)
+            if after := self._confirmed_push(pending):
+                return after, {}, "push"
+        if self._api_wait_remaining():
+            return {}, {}, None
+
+        self._push_counts["command_api_verifications"] += 1
+        timing = {}
+        await self.async_refresh_for("command", timing)
+        if after := self._confirmed_push(pending):
+            return after, {}, "push"
+        after = (self.data or {}).get(pending.mid, {})
+        raw = self._last_raw_api.get(pending.mid, {})
+        before = pending.before
+        if (timing.get("outcome") != "success" or not _same_device(before, after)
+                or not _same_device(before, raw) or after.get("reachable") is False
+                or raw.get("reachable") is False):
+            return {}, {}, None
+        if all(confirmed(before, state, pending.kind, pending.value, deadline=pending.deadline)
+               for state in (raw, after)):
+            return after, raw, "api"
+        if (pending.kind == "preset" and pending.value == "schedule" and pending.request[0] == "setthermmode"
+                and self._needs_room_return(before, after, raw)):
+            return after, raw, "intermediate"
+        return after, raw, None
+
+    def _can_resend(self, pending):
+        home = pending.before["home_id"]
+        adapter = getattr(self, "webhook_v1", None)
+        if (not self.cloud_push or pending.stream_epoch != self._push_epoch
+                or adapter is None or not adapter.command_cache_ready
+                or pending.kind == "temperature" or pending.control_changed
+                or self._confirmed_push(pending) or self._api_wait_remaining()
+                or self._command_intents.get(home) is not pending.intent
+                or (pending.deadline is not None and pending.deadline <= utc_now().timestamp())):
+            return False
+        for data in (self.data or {}, self._last_raw_api):
+            if _home_controls(data, home) != pending.initial_control:
+                return False
+            try:
+                if command(data.get(pending.mid, {}), pending.kind, pending.value,
+                           deadline=pending.deadline) != pending.request:
+                    return False
+            except ValueError:
+                return False
+        return True
+
+    async def _recover_write(self, pending, error, raw):
+        if not error.retryable or not raw or not self._can_resend(pending):
+            self._recovery["write_retries_suppressed"] += 1
+            return {}, {}, None
+        await async_sleep(COMMAND_RETRY_DELAY_SECONDS)
+        if after := self._confirmed_push(pending):
+            return after, {}, "push"
+        if not self._can_resend(pending):
+            self._recovery["write_retries_suppressed"] += 1
+            return {}, {}, None
+        after, raw, proof = await self._verify_write(pending, 0)
+        if proof:
+            return after, raw, proof
+        if not raw or not self._can_resend(pending):
+            self._recovery["write_retries_suppressed"] += 1
+            return {}, {}, None
+        pending.retrying = True
+        try:
+            await self._send_command(pending)
+        except CommandRetryAborted:
+            self._recovery["write_retries_suppressed"] += 1
+            return (after, {}, "push") if (after := self._confirmed_push(pending)) else ({}, {}, None)
+        except HomeAssistantError:
+            if pending.resend_sent:
+                self._recovery["write_retries_failed"] += 1
+            else:
+                self._recovery["write_retries_suppressed"] += 1
+        return await self._verify_write(pending, COMMAND_PUSH_WAIT_SECONDS)
 
     def _verified_command(self, pending, after, source):
         self._push_counts[f"commands_confirmed_by_{source}"] += 1

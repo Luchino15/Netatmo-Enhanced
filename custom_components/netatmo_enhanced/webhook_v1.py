@@ -22,6 +22,7 @@ from .webhook_core import (
 _LOGGER = logging.getLogger(__name__)
 _ID_KEY = "enhanced_webhook_id"
 _ACTIVE_MODES = {MODE_RECEIVE, MODE_REFRESH, MODE_PUSH}
+_VERIFIED_REGISTRATIONS = {"registered", "already_registered", "registered_verified"}
 
 
 class WebhookV1:
@@ -131,8 +132,15 @@ class WebhookV1:
         self.registration = await ensure_subscription(
             self.coordinator.async_webhook_request, url, details=self.registration_details
         )
-        if self.registration not in {"registered", "already_registered", "registered_verified"}:
+        if self.registration not in _VERIFIED_REGISTRATIONS:
             _LOGGER.warning("Registrazione webhook Netatmo Enhanced: %s", self.registration)
+
+    @property
+    def command_cache_ready(self):
+        return (self.mode == MODE_PUSH and self._id is not None
+                and self.registration in _VERIFIED_REGISTRATIONS
+                and not self.receiver.counts["webhook_deletion"]
+                and not self._pending and not self._refreshing)
 
     async def _handle(self, _hass, _webhook_id, request):
         registration_id, receiver = self._id, self.receiver
@@ -237,6 +245,7 @@ class WebhookV1:
                 self._record_wait("command_lock_wait_ms", lock_wait_started, now)
                 guard = self.coordinator.guard
                 ready_at = max(guard.get("until", 0),
+                               guard.get("transient_until", 0),
                                guard.get("refresh_started", -float("inf")) + MIN_REFRESH_SECONDS,
                                deferred_until)
                 delay = ready_at - now
@@ -273,7 +282,12 @@ class WebhookV1:
                                                timing["completed_monotonic_s"]),
                                 )
                     continue
-                wait_reason = "http_429_cooldown" if ready_at == guard.get("until") else "minimum_interval"
+                if ready_at == guard.get("until"):
+                    wait_reason = "http_429_cooldown"
+                elif ready_at == guard.get("transient_until"):
+                    wait_reason = "retry_after"
+                else:
+                    wait_reason = "minimum_interval"
                 for record in self._pending:
                     record["last_api_wait_reason"] = wait_reason
             try:

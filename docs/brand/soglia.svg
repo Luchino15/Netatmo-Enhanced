@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="title">
+  <title id="title">Soglia · Netatmo Enhanced</title>
+  <circle cx="64" cy="64" r="58" fill="none" stroke="#19324B" stroke-width="12"/>
+  <path d="M42 66V42a12 12 0 0 1 24 0v24a20 20 0 1 1-24 0Z" fill="none" stroke="#19324B" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M54 59v22" fill="none" stroke="#BC472D" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="54" cy="82" r="8" fill="#BC472D"/>
+  <path d="M80 46a17 17 0 0 1 17 17M80 33a30 30 0 0 1 30 30" fill="none" stroke="#007984" stroke-width="8" stroke-linecap="round"/>
+</svg>

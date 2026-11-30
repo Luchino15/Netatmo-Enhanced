@@ -75,6 +75,14 @@
       }
     }
   },
+  "exceptions": {
+    "command_preflight_failed": {
+      "message": "La verifica iniziale dello stato con Netatmo non è riuscita."
+    },
+    "command_unconfirmed": {
+      "message": "Esito del comando non confermato. Controlla lo Smarther o l’app prima di ripeterlo."
+    }
+  },
   "application_credentials": {
     "description": "Crea una nuova applicazione personale su https://dev.netatmo.com/ e inserisci Client ID e Client Secret. Non usare le credenziali dell'integrazione ufficiale."
   }

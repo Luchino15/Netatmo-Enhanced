@@ -1,40 +1,45 @@
-"""Exercise the real command method with offline fake API responses."""
-import ast
-import asyncio
-from pathlib import Path
-from types import SimpleNamespace
+"""Exercise winter preset return using the actual API-mode command path."""
 import unittest
-from test_commands import c
+from unittest.mock import AsyncMock, patch
 
-source=Path(__file__).resolve().parents[1]/'custom_components/netatmo_enhanced/coordinator.py'
-cls=next(x for x in ast.parse(source.read_text()).body if isinstance(x,ast.ClassDef) and x.name=='EnhancedCoordinator')
-method=next(x for x in cls.body if isinstance(x,ast.AsyncFunctionDef) and x.name=='async_command')
-class HomeAssistantError(Exception): pass
-class UpdateFailed(Exception): pass
-class ConfigEntryAuthFailed(Exception): pass
-async def sleep(_): pass
-ns=dict(asyncio=SimpleNamespace(sleep=sleep), command=c.command, confirmed=c.confirmed, NEW_COMMANDS=set(), SCOPES={'write'}, token_scopes=lambda token:set(token), HomeAssistantError=HomeAssistantError,UpdateFailed=UpdateFailed,ConfigEntryAuthFailed=ConfigEntryAuthFailed)
-exec(compile(ast.Module(body=[method],type_ignores=[]),str(source),'exec'),ns)
-run=ns['async_command']
+from push_harness import PushHarness
+from push_payloads import HOME, MODULE, ROOM
 
-def state(room,home,season='heating'):
-    return dict(home_id='h',room_id='r',season=season,reachable=True,room_mode=room,home_mode=home,mode=home if room=='home' and home in ('away','hg') else room)
+
+def state(room, home, season="heating"):
+    mode = home if room == "home" and home in {"away", "hg"} else room
+    return dict(home_id=HOME, room_id=ROOM, season=season, reachable=True,
+                room_mode=room, home_mode=home, mode=mode)
+
 
 class TestReturn(unittest.IsolatedAsyncioTestCase):
-    async def exercise(self,initial,updates,expected,success=True):
-        calls=[]; updates=iter(updates)
-        obj=SimpleNamespace(command_lock=asyncio.Lock(),data={'m':initial},last_update_success=True,oauth=SimpleNamespace(token=['write']))
-        async def refresh(source):
+    async def exercise(self, initial, updates, expected, success=True):
+        harness = await PushHarness.create(mode="refresh")
+        self.addAsyncCleanup(harness.stop)
+        coordinator = harness.coordinator
+        coordinator.data = {MODULE: initial}
+        updates = iter(updates)
+        calls = []
+
+        async def refresh(source, timing):
             self.assertEqual(source, "command")
-            obj.data={'m':next(updates)}
-        async def request(endpoint,**kwargs):
+            coordinator.data = {MODULE: next(updates)}
+            coordinator._last_raw_api = coordinator.data
+            timing["outcome"] = "success"
+
+        async def http_hook(endpoint, _kwargs):
             calls.append(endpoint)
-            return {'status':'ok'}
-        obj.async_refresh_for=refresh;obj._request=request
-        if success: await run(obj,'m','preset','schedule')
-        else:
-            with self.assertRaises(HomeAssistantError): await run(obj,'m','preset','schedule')
-        self.assertEqual(calls,expected)
+
+        coordinator.async_refresh_for = refresh
+        harness.http_hook = http_hook
+        with patch.object(harness.coordinator_module, "async_sleep", AsyncMock()):
+            if success:
+                await coordinator.async_command(MODULE, "preset", "schedule")
+            else:
+                with self.assertRaises(harness.coordinator_module.HomeAssistantError):
+                    await coordinator.async_command(MODULE, "preset", "schedule")
+        self.assertEqual(calls, expected)
+
     async def test_manual_only(self):
         a=state('manual','schedule'); b=state('home','schedule')
         await self.exercise(a,[a,b],['setstate'])

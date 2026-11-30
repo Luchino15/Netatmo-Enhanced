@@ -203,12 +203,14 @@ class PushProjectionTests(unittest.TestCase):
         self.assertFalse(self.apply(room_event(142, therm_setpoint_end_time=None)).reasons)
         self.assert_values(mode="home", target_temperature=20, setpoint_end_time=None)
 
-    def test_cooling_boost_and_off_keep_null_validation_contextual(self):
+    def test_cooling_off_and_boost_keep_null_validation_contextual(self):
         self.apply(season_event("cooling"))
-        invalid = self.apply(room_event(150, cooling_setpoint_mode="off",
-                                        cooling_setpoint_temperature=None))
-        self.assertIn("boost_context_missing", invalid.reasons)
-        self.assert_values(mode="off", target_temperature=26)
+        off = self.apply(room_event(150, cooling_setpoint_mode="off",
+                                    cooling_setpoint_temperature=None,
+                                    cooling_setpoint_end_time=None))
+        self.assertFalse(off.reasons)
+        self.assert_values(mode="off", target_temperature=None, setpoint_end_time=None,
+                           home_mode="schedule", therm_setpoint_temperature=18)
 
         valid = self.apply(room_event(
             151, cooling_setpoint_mode="max", cooling_setpoint_temperature=None,
@@ -226,6 +228,89 @@ class PushProjectionTests(unittest.TestCase):
         ))
         self.assertFalse(stop.reasons)
         self.assert_values(mode="home", target_temperature=25, setpoint_end_time=None)
+
+    def test_cooling_off_auto_replay_duplicate_and_obsolete(self):
+        self.apply(season_event("cooling"))
+        off = room_event(160, cooling_setpoint_mode="off", cooling_setpoint_temperature=None,
+                         cooling_setpoint_end_time=None)
+        result = self.apply(off)
+        self.assertTrue(result.changed)
+        self.assertFalse(result.reasons)
+        self.assert_values(room_mode="off", home_mode="schedule", target_temperature=None,
+                           setpoint_end_time=None, cooling_setpoint_temperature=None)
+        duplicate = self.apply(off)
+        self.assertEqual(duplicate.outcomes, {"duplicate"})
+        self.assertFalse(duplicate.changed)
+        self.assertFalse(duplicate.reasons)
+        self.assertFalse(self.apply(season_event("cooling")).reasons)
+
+        auto = self.apply(room_event(161, cooling_setpoint_mode="home",
+                                     cooling_setpoint_temperature=25.5,
+                                     cooling_setpoint_end_time=None))
+        self.assertTrue(auto.changed)
+        self.assertFalse(auto.reasons)
+        self.assert_values(room_mode="home", home_mode="schedule", target_temperature=25.5)
+        stale = self.apply(off)
+        self.assertIn("obsolete", stale.outcomes)
+        self.assertFalse(stale.changed)
+        self.assert_values(room_mode="home", target_temperature=25.5)
+
+    def test_mode_only_cooling_off_and_auto_hide_unverified_target(self):
+        self.apply(season_event("cooling"))
+        self.apply(room_event(170, cooling_setpoint_mode="manual", cooling_setpoint_temperature=24,
+                              cooling_setpoint_end_time=2_100_000_000))
+        self.assertFalse(self.apply(room_event(171, cooling_setpoint_mode="off")).reasons)
+        self.assert_values(mode="off", target_temperature=None, setpoint_end_time=None,
+                           cooling_setpoint_temperature=24, cooling_setpoint_end_time=2_100_000_000)
+        partial_auto = self.apply(room_event(172, cooling_setpoint_mode="home"))
+        self.assertIn("off_details_missing", partial_auto.reasons)
+        self.assert_values(mode="home", target_temperature=None, cooling_setpoint_temperature=24)
+        obsolete = self.apply(room_event(171, cooling_setpoint_temperature=None))
+        self.assertFalse(obsolete.changed)
+        self.assertIn("obsolete", obsolete.outcomes)
+        result = self.apply(room_event(172, cooling_setpoint_temperature=26.5))
+        self.assertFalse(result.reasons)
+        self.assert_values(mode="home", target_temperature=26.5, cooling_setpoint_temperature=26.5)
+
+    def test_cooling_off_and_resume_match_same_sequence_fragments_in_either_order(self):
+        self.apply(season_event("cooling"))
+        unknown = self.apply(room_event(180, cooling_setpoint_temperature=None))
+        self.assertTrue(unknown.reasons)
+        self.assert_values(mode="home", target_temperature=26)
+        off = self.apply(room_event(180, cooling_setpoint_mode="off", cooling_setpoint_end_time=None))
+        self.assertFalse(off.reasons)
+        self.assertIn("cooling_setpoint_temperature", off.accepted[MODULE])
+        self.assert_values(mode="off", target_temperature=None, cooling_setpoint_temperature=None)
+
+        self.assertFalse(self.apply(room_event(181, cooling_setpoint_temperature=24.5)).reasons)
+        self.assert_values(mode="off", target_temperature=None, cooling_setpoint_temperature=24.5)
+        auto = self.apply(room_event(181, cooling_setpoint_mode="home"))
+        self.assertFalse(auto.reasons)
+        self.assert_values(mode="home", target_temperature=24.5)
+        conflict = self.apply(room_event(181, cooling_setpoint_mode="off",
+                                         cooling_setpoint_temperature=None))
+        self.assertIn("sequence_conflict", conflict.reasons)
+        self.assertFalse(conflict.changed)
+        self.assert_values(mode="home", target_temperature=24.5)
+
+    def test_null_cooling_target_is_ambiguous_in_an_ordinary_mode(self):
+        self.apply(season_event("cooling"))
+        result = self.apply(room_event(190, cooling_setpoint_mode="home",
+                                       cooling_setpoint_temperature=None))
+        self.assertTrue(result.reasons)
+        self.assert_values(mode="home", target_temperature=26, cooling_setpoint_temperature=26)
+
+    def test_known_off_retransmission_cannot_invalidate_an_api_confirmed_resume(self):
+        self.apply(season_event("cooling"))
+        off = room_event(195, cooling_setpoint_mode="off", cooling_setpoint_temperature=None,
+                         cooling_setpoint_end_time=None)
+        self.apply(off)
+        self.state = {MODULE: model.project({**api_state(), "season": "cooling"})}
+        self.push.reconciled(self.state)
+        result = self.apply(off)
+        self.assertEqual(result.outcomes, {"duplicate"})
+        self.assertFalse(result.reasons)
+        self.assert_values(mode="home", target_temperature=26)
 
     def test_api_boost_with_old_numeric_target_never_exposes_a_boost_setpoint(self):
         for season, field in (("heating", "therm"), ("cooling", "cooling")):

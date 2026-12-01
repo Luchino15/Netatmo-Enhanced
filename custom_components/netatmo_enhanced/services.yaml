@@ -49,3 +49,5 @@ set_manual_temperature:
           step: 1
           mode: box
           unit_of_measurement: min
+
+clear_command_history: {}

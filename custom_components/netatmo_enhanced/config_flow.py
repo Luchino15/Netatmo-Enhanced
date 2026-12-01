@@ -4,6 +4,7 @@ import probatio
 from homeassistant.config_entries import SOURCE_REAUTH, OptionsFlow
 from homeassistant.core import callback
 from homeassistant.helpers import config_entry_oauth2_flow, selector
+from .command_history import PERSIST_COMMAND_HISTORY
 from .const import DOMAIN, SCOPES
 from .webhook_core import MODE_KEY, MODE_OFF, MODE_PUSH, MODE_RECEIVE, MODE_REFRESH
 
@@ -49,7 +50,7 @@ class NetatmoEnhancedFlow(
 
 
 class WebhookOptionsFlow(OptionsFlow):
-    """Select the webhook behavior of the current config entry."""
+    """Select the webhook behavior and local command history retention."""
 
     async def async_step_init(self, user_input=None):
         if user_input is not None:
@@ -65,5 +66,8 @@ class WebhookOptionsFlow(OptionsFlow):
                         translation_key=MODE_KEY,
                     )
                 ),
+                probatio.Optional(
+                    PERSIST_COMMAND_HISTORY, default=self.config_entry.options.get(PERSIST_COMMAND_HISTORY, False),
+                ): selector.BooleanSelector(),
             }),
         )

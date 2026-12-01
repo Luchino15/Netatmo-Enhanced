@@ -3,10 +3,13 @@
 import probatio
 
 from homeassistant.components.climate import DOMAIN as CLIMATE_DOMAIN
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import ATTR_TEMPERATURE
 from homeassistant.core import callback
-from homeassistant.helpers.service import async_register_platform_entity_service
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.service import async_register_admin_service, async_register_platform_entity_service
 
+from .command_history import create_store
 from .commands import BOOST_DURATIONS, MANUAL_MAX_MINUTES
 from .const import DOMAIN
 
@@ -47,3 +50,16 @@ def async_setup_services(hass):
             hass, DOMAIN, action, entity_domain=CLIMATE_DOMAIN,
             func=f"async_{action}", schema=schema,
         )
+
+    async def clear_command_history(_call):
+        success = True
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            if entry.state is ConfigEntryState.LOADED:
+                success = await entry.runtime_data.command_history.async_clear(create_store(hass, entry.entry_id)) and success
+        if not success:
+            raise HomeAssistantError(
+                "Unable to clear the saved command history",
+                translation_domain=DOMAIN, translation_key="clear_command_history_failed",
+            )
+
+    async_register_admin_service(hass, DOMAIN, "clear_command_history", clear_command_history)

@@ -16,10 +16,14 @@
   "options": {
     "step": {
       "init": {
-        "title": "Webhook settings",
+        "title": "Webhook and diagnostics",
         "description": "Choose how Netatmo notifications update Home Assistant. Direct update is experimental and uses periodic API polling as a fallback.",
         "data": {
-          "webhook_mode": "Webhook mode"
+          "webhook_mode": "Webhook mode",
+          "persist_command_history": "Keep command diagnostic history"
+        },
+        "data_description": {
+          "persist_command_history": "Keep up to 100 pseudonymized operations locally for 48 hours, including across restarts."
         }
       }
     }
@@ -135,6 +139,10 @@
           "description": "Manual override duration in whole minutes, from 1 through 720."
         }
       }
+    },
+    "clear_command_history": {
+      "name": "Clear command history",
+      "description": "Clear command diagnostics from memory and local storage for loaded entries."
     }
   },
   "exceptions": {
@@ -143,6 +151,18 @@
     },
     "command_unconfirmed": {
       "message": "The command outcome could not be confirmed. Check Smarther or the app before repeating it."
+    },
+    "command_scope_unconfirmed": {
+      "message": "The home and room modes could not be verified. Refresh the data and try again."
+    },
+    "command_superseded": {
+      "message": "A newer command stopped this operation."
+    },
+    "command_state_changed": {
+      "message": "The state or season changed. Check the current values and try again."
+    },
+    "clear_command_history_failed": {
+      "message": "Unable to clear the saved command history."
     }
   },
   "application_credentials": {

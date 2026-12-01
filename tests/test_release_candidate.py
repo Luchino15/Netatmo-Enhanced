@@ -111,10 +111,11 @@ class ReleaseVersionTests(unittest.IsolatedAsyncioTestCase):
                 Integration.resolve_from_root, hass, root, DOMAIN,
             )
             self.assertIsNotNone(integration)
-            self.assertEqual(integration.version, "1.0.0-rc.1")
+            self.assertEqual(integration.version, "1.0.0-rc.2")
             await hass.async_add_executor_job(_check_loadable_manifest, components / DOMAIN, DOMAIN)
         tag = f"v{integration.version}"
         self.assertTrue(is_valid_ref(tag))
         self.assertEqual(ref_version(f"tags/{tag}"), tag)
         self.assertTrue(is_newer_version(tag, "v0.6.0"))
+        self.assertTrue(is_newer_version(tag, "v1.0.0-rc.1"))
         self.assertTrue(is_newer_version("v1.0.0", tag))

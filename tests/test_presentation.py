@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from push_harness import HA_AVAILABLE, PushHarness
 from push_payloads import MODULE, room_event, season_event
@@ -24,6 +25,7 @@ MODES = {
         "boost": "Boost", "off": "Off",
     },
 }
+PRESETS = {"it": {**MODES["it"], "schedule": "Programma"}, "en": MODES["en"]}
 SEASONS = {
     "it": {"heating": "Riscaldamento", "cooling": "Raffrescamento"},
     "en": {"heating": "Heating", "cooling": "Cooling"},
@@ -36,15 +38,16 @@ class PresentationFilesTests(unittest.TestCase):
             return json.loads((PACKAGE / path).read_text(encoding="utf-8"))
 
         self.assertEqual(read("strings.json"), read("translations/en.json"))
-        self.assertEqual(read("manifest.json")["version"], "1.0.0-rc.1")
+        self.assertEqual(read("manifest.json")["version"], "1.0.0-rc.2")
         for language, expected in MODES.items():
             catalog = read(f"translations/{language}.json")
             self.assertEqual(set(catalog["services"]), {
                 "set_boost", "stop_boost", "cycle_boost", "set_manual_temperature",
+                "clear_command_history",
             })
             entities = catalog["entity"]
             climate = entities["climate"]["smarther"]["state_attributes"]
-            self.assertEqual(climate["preset_mode"]["state"], expected)
+            self.assertEqual(climate["preset_mode"]["state"], PRESETS[language])
             self.assertEqual(climate["netatmo_setpoint_mode"]["state"], expected)
             self.assertEqual(climate["temperature_control_mode"]["state"], SEASONS[language])
             self.assertEqual(entities["sensor"]["mode"]["state"], expected)
@@ -56,6 +59,8 @@ class PresentationFilesTests(unittest.TestCase):
         self.assertEqual(preset["frost_guard"], "mdi:snowflake-thermometer")
         self.assertNotIn("away", preset)
         self.assertNotIn("boost", preset)
+        for state in ("home", "schedule"):
+            self.assertEqual(icons["sensor"]["mode"]["state"][state], "mdi:calendar-clock")
         self.assertEqual(icons["sensor"]["season"]["state"],
                          {"heating": "mdi:fire", "cooling": "mdi:snowflake"})
 
@@ -75,9 +80,15 @@ class ClimatePresentationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(climate.preset_modes, ["schedule", "away", "frost_guard", "boost"])
         self.assertEqual(climate.hvac_modes, ["auto"])
         self.assertEqual((climate.hvac_mode, climate.hvac_action, climate.preset_mode), ("auto", "idle", "schedule"))
+        self.assertEqual(climate.extra_state_attributes["netatmo_setpoint_mode"], "home")
         self.assertEqual((season.native_value, mode.native_value), ("heating", "home"))
         self.assertIsNone(expiry.native_value)
         climate_error = entity_platforms()[0].HomeAssistantError
+        with patch.object(harness.coordinator, "async_command", new_callable=AsyncMock) as command:
+            await climate.async_set_preset_mode("schedule")
+            with self.assertRaises(climate_error):
+                await climate.async_set_preset_mode("Programma")
+            command.assert_awaited_once_with(MODULE, "preset", "schedule")
         for unsupported in ("heat", "cool", "off"):
             with self.subTest(season="heating", mode=unsupported), self.assertRaises(climate_error):
                 await climate.async_set_hvac_mode(unsupported)
@@ -120,6 +131,9 @@ class NativePresentationTests(unittest.IsolatedAsyncioTestCase):
             for key, expected in MODES[language].items():
                 self.assertEqual(translation.async_translate_state_attr(
                     self.hass, key, "climate", DOMAIN, "smarther", None, "preset_mode",
+                ), PRESETS[language][key])
+                self.assertEqual(translation.async_translate_state_attr(
+                    self.hass, key, "climate", DOMAIN, "smarther", None, "netatmo_setpoint_mode",
                 ), expected)
                 self.assertEqual(translation.async_translate_state(
                     self.hass, key, "sensor", DOMAIN, "mode", None,

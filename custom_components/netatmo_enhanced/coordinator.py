@@ -12,10 +12,11 @@ from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from .command_history import CommandHistory
 from .const import BASE_URL, DOMAIN, SCOPES, token_scopes
 from .commands import (
-    BOOST_DURATIONS, DEADLINE_TOLERANCE_SECONDS, SEASON_PREFIX, command, confirmed,
-    requested_duration,
+    BOOST_DURATIONS, DEADLINE_TOLERANCE_SECONDS, HEATING_ROOM_OVERRIDES,
+    SEASON_PREFIX, command, confirmed, heating_schedule_layers, requested_duration,
 )
 from .cloud_push import PushState, home_identity
 from .model import COOLING_TARGET_NEEDS_REPORT, discover, project, snapshot
@@ -90,10 +91,12 @@ class CommandObservation:
     intent: object = None
     initial_control: dict = field(default_factory=dict)
     control_changed: bool = False
+    intermediate_conflict: bool = False
     retrying: bool = False
     resend_sent: bool = False
     uncertain: bool = False
     cached_preflight: bool = False
+    verify_heating_schedule_scope: bool = False
     stream_epoch: int = 0
 
     def matches(self, state):
@@ -141,6 +144,8 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         self.lock = asyncio.Lock()
         self.command_lock = asyncio.Lock()
         self.metrics = ApiMetrics()
+        self.command_history = CommandHistory()
+        self._command_traces = {}
         self._refresh_requests = {}
         self._active_refreshes = {}
         self.cloud_push = False
@@ -248,7 +253,21 @@ class EnhancedCoordinator(DataUpdateCoordinator):
 
     def _observe_command(self, payload, result):
         pending = self._command_observation
-        if pending is None or not pending.armed:
+        if pending is None:
+            return
+        state = result.data.get(pending.mid, {})
+        if pending.verify_heating_schedule_scope and result.changed:
+            if not pending.armed:
+                pending.control_changed |= any(state.get(key) != pending.before.get(key) for key in CONTROL_FIELDS)
+            elif pending.request[0] == "setthermmode" and pending.before.get("room_mode") in HEATING_ROOM_OVERRIDES:
+                layers = heating_schedule_layers(state)
+                previous = heating_schedule_layers(pending.before)
+                if (not _same_device(pending.before, state) or state.get("reachable") is False
+                        or previous is None or layers is None or layers[0] not in {previous[0], "schedule"}
+                        or not self._same_override(pending.before, state)
+                        or state.get("active_schedule_id") != pending.before.get("active_schedule_id")):
+                    pending.intermediate_conflict = True
+        if not pending.armed:
             return
         fields = result.accepted.get(pending.mid, set())
         home = pending.before["home_id"]
@@ -256,7 +275,6 @@ class EnhancedCoordinator(DataUpdateCoordinator):
                 or (result.changed and _home_controls(result.data, home) != pending.initial_control)):
             pending.control_changed = True
         pending.observed.update(fields)
-        state = result.data.get(pending.mid, {})
         if not pending.matches(state):
             pending.ready.clear()
         elif pending.required & fields:
@@ -438,6 +456,11 @@ class EnhancedCoordinator(DataUpdateCoordinator):
             completed = monotonic()
             duration = elapsed_ms(started, completed)
             self.metrics.request(source, method, endpoint, duration, status, outcome)
+            if source == "command" and (trace := self._command_trace()) is not None:
+                pending = self._command_observation
+                trace.http(endpoint.removeprefix("/api/"), kwargs.get("data"), kwargs.get("json"),
+                           status, outcome, pending is not None and pending.retrying,
+                           pending.minutes if pending is not None else None)
             if timing is not None:
                 timing["last_http_completed_monotonic_s"] = completed
                 if outcome != "success":
@@ -628,7 +651,35 @@ class EnhancedCoordinator(DataUpdateCoordinator):
                 and state.get("reachable") is True and state.get("season") in SEASON_PREFIX
                 and state.get("home_mode") is not None and state.get("room_mode") is not None)
 
+    def _command_trace(self):
+        return self._command_traces.get(asyncio.current_task())
+
     async def async_command(self, mid, kind, value):
+        task = asyncio.current_task()
+        state = (self.data or {}).get(mid, {})
+        trace = self.command_history.start(kind, value, state)
+        self._command_traces[task] = trace
+        result, reason = "not_sent", None
+        try:
+            await self._async_command(mid, kind, value)
+            result = "confirmed"
+        except asyncio.CancelledError:
+            result, reason = trace.failed("command_cancelled")
+            raise
+        except HomeAssistantError as error:
+            reason = trace.row.get("reason") or {
+                "command_preflight_failed": "preflight_unavailable",
+                "command_scope_unconfirmed": "unknown_control_state",
+                "command_superseded": "newer_request",
+                "command_state_changed": "state_changed",
+            }.get(error.translation_key)
+            result, reason = trace.failed(reason)
+            raise
+        finally:
+            self._command_traces.pop(task, None)
+            self.command_history.append(trace, result, (self.data or {}).get(mid, {}), reason)
+
+    async def _async_command(self, mid, kind, value):
         state = (self.data or {}).get(mid, {})
         if not state:
             raise HomeAssistantError("Dati non disponibili: aggiorna prima il termostato")
@@ -650,7 +701,9 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         if not self.last_update_success or old.get("home_id") != home:
             raise HomeAssistantError("Dati non disponibili: aggiorna prima il termostato")
         before = old
-        cached = allow_cache and self._command_can_use_cache(old)
+        heating_schedule_return = kind == "preset" and value == "schedule" and old.get("season") == "heating"
+        verify_scope = heating_schedule_return and self._heating_schedule_requires_api(mid, old)
+        cached = allow_cache and not verify_scope and self._command_can_use_cache(old)
         if not cached:
             timing = {}
             await self.async_refresh_for("command", timing)
@@ -663,6 +716,12 @@ class EnhancedCoordinator(DataUpdateCoordinator):
             if not _same_device(old, before) or before.get("season") != old.get("season"):
                 raise HomeAssistantError("Stato o stagione cambiati: controlla i valori e riprova")
 
+        if heating_schedule_return:
+            verify_scope |= self._heating_schedule_requires_api(mid, before)
+            if verify_scope:
+                self._check_heating_schedule_scope(mid, before)
+        if (trace := self._command_trace()) is not None:
+            trace.before(before)
         label = kind if kind in NEW_COMMANDS else None
         if kind == "preset" and value == "schedule" and before.get("season") == "cooling":
             label = "cooling_auto"
@@ -670,14 +729,18 @@ class EnhancedCoordinator(DataUpdateCoordinator):
             kind, value = self._next_boost(mid, before)
         after, raw, endpoint = await self._write_and_verify(
             mid, before, kind, value, intent=intent, label=label, cached_preflight=cached,
-            preserve_manual_override=label in {"cycle_boost", "stop_boost"},
+            preserve_manual_override=verify_scope or label in {"cycle_boost", "stop_boost"},
+            verify_heating_schedule_scope=verify_scope,
         )
         if (kind == "preset" and value == "schedule" and endpoint == "setthermmode"
-                and self._needs_room_return(before, after, raw)
-                and self._command_intents.get(home) is intent):
-            after, _, _ = await self._write_and_verify(
-                mid, after, kind, value, intent=intent, preserve_manual_override=True,
-            )
+                and self._needs_room_return(before, after, raw)):
+            if self._command_intents.get(home) is intent:
+                after, _, _ = await self._write_and_verify(
+                    mid, after, kind, value, intent=intent, preserve_manual_override=True,
+                    verify_heating_schedule_scope=verify_scope,
+                )
+            elif verify_scope:
+                raise self._command_superseded_error()
         if not after or (kind == "preset" and not confirmed(before, after, kind, value)):
             self._push_counts["commands_unconfirmed"] += 1
             self._cache_requires_sync = True
@@ -685,6 +748,31 @@ class EnhancedCoordinator(DataUpdateCoordinator):
                 "Esito del comando non confermato. Controlla lo Smarther o l'app prima di ripeterlo.",
                 translation_domain=DOMAIN, translation_key="command_unconfirmed",
             )
+
+    def _heating_schedule_requires_api(self, mid, current):
+        raw = self._last_raw_api.get(mid, {})
+        current_layers, raw_layers = heating_schedule_layers(current), heating_schedule_layers(raw)
+        return (current_layers is None or raw_layers is None or not _same_device(current, raw)
+                or "hg" in current_layers or "hg" in raw_layers or current_layers[0] != raw_layers[0])
+
+    def _check_heating_schedule_scope(self, mid, current, expected_override=None):
+        """Check both layers against the raw API snapshot before changing either."""
+        raw = self._last_raw_api.get(mid, {})
+        layers = heating_schedule_layers(current)
+        if (layers is None or layers != heating_schedule_layers(raw)
+                or not _same_device(current, raw) or current.get("reachable") is False or raw.get("reachable") is False
+                or (expected_override is not None and not self._same_override(expected_override, raw))):
+            raise HomeAssistantError(
+                "Impossibile verificare la modalità di abitazione e stanza. Aggiorna i dati e riprova.",
+                translation_domain=DOMAIN, translation_key="command_scope_unconfirmed",
+            )
+
+    @staticmethod
+    def _command_superseded_error():
+        return HomeAssistantError(
+            "Un comando più recente per l’abitazione ha sostituito questa richiesta.",
+            translation_domain=DOMAIN, translation_key="command_superseded",
+        )
 
     @staticmethod
     def _boost_context(state):
@@ -726,13 +814,25 @@ class EnhancedCoordinator(DataUpdateCoordinator):
             pending.resend_sent = True
             self._recovery["write_retries"] += 1
             return pending.request
+        verify_scope = pending.verify_heating_schedule_scope or (
+            pending.kind == "preset" and pending.value == "schedule"
+            and pending.before.get("season") == "heating"
+            and self._heating_schedule_requires_api(pending.mid, current)
+        )
+        if verify_scope:
+            if self._command_intents.get(pending.before["home_id"]) is not pending.intent:
+                raise self._command_superseded_error()
+            self._check_heating_schedule_scope(pending.mid, current, pending.before)
         if (not _same_device(pending.before, current)
                 or current.get("season") != pending.before.get("season")
-                or (pending.preserve_manual_override
-                    and (not self._same_override(pending.before, current)
+                or ((pending.preserve_manual_override or verify_scope)
+                    and (pending.control_changed or not self._same_override(pending.before, current)
                          or self._command_intents.get(current["home_id"]) is not pending.intent))
                 or command(current, pending.kind, pending.value, deadline=pending.deadline) != pending.request):
-            raise HomeAssistantError("Stato o stagione cambiati: controlla i valori e riprova")
+            raise HomeAssistantError(
+                "Stato o stagione cambiati: controlla i valori e riprova",
+                translation_domain=DOMAIN, translation_key="command_state_changed",
+            )
         if pending.cached_preflight:
             if pending.stream_epoch != self._push_epoch or not self._command_can_use_cache(current):
                 raise CommandCacheExpired
@@ -740,6 +840,8 @@ class EnhancedCoordinator(DataUpdateCoordinator):
             self._recovery["command_preflight_requests_avoided"] += 1 + len({
                 state["home_id"] for state in self.data.values()
             })
+            if (trace := self._command_trace()) is not None:
+                trace.row["used_preflight_cache"] = True
         if pending.minutes is not None:
             pending.deadline = int(utc_now().timestamp()) + pending.minutes * 60
             pending.request = command(current, pending.kind, pending.value, deadline=pending.deadline)
@@ -749,7 +851,7 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         return pending.request
 
     async def _write_and_verify(self, mid, before, kind, value, *, intent, preserve_manual_override=False,
-                                label=None, cached_preflight=False):
+                                label=None, cached_preflight=False, verify_heating_schedule_scope=False):
         try:
             minutes = requested_duration(kind, value)
             deadline = int(utc_now().timestamp()) + minutes * 60 if minutes is not None else None
@@ -757,10 +859,15 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         except ValueError as exc:
             raise HomeAssistantError(str(exc)) from exc
         endpoint = request[0]
+        trace = self._command_trace()
+        if trace is not None:
+            trace.select(endpoint)
         pending = CommandObservation(mid, before, kind, value, request,
                                      preserve_manual_override=preserve_manual_override,
                                      minutes=minutes, deadline=deadline, label=label, intent=intent,
-                                     cached_preflight=cached_preflight, stream_epoch=self._push_epoch)
+                                     cached_preflight=cached_preflight,
+                                     verify_heating_schedule_scope=verify_heating_schedule_scope,
+                                     stream_epoch=self._push_epoch)
         prefix = SEASON_PREFIX[before["season"]]
         if kind in {"temperature", "temperature_duration"}:
             pending.required = {f"{prefix}_setpoint_mode", f"{prefix}_setpoint_temperature"}
@@ -782,6 +889,8 @@ class EnhancedCoordinator(DataUpdateCoordinator):
             if proof:
                 if proof != "intermediate":
                     self._verified_command(pending, after, proof)
+                elif trace is not None:
+                    trace.phase("intermediate", after)
                 if pending.uncertain:
                     self._recovery["writes_verified_after_error"] += 1
                     if not pending.resend_sent:
@@ -791,6 +900,9 @@ class EnhancedCoordinator(DataUpdateCoordinator):
                 return after, raw, endpoint
             if pending.uncertain:
                 self._recovery["writes_unresolved_after_error"] += 1
+            if (trace is not None and endpoint == "setthermmode" and verify_heating_schedule_scope
+                    and before.get("room_mode") in HEATING_ROOM_OVERRIDES):
+                trace.row.setdefault("reason", "intermediate_not_confirmed")
             self._controls.command(pending.label, "unconfirmed", minutes=pending.minutes)
             return {}, {}, endpoint
         except HomeAssistantError:
@@ -803,20 +915,36 @@ class EnhancedCoordinator(DataUpdateCoordinator):
 
     async def _send_command(self, pending):
         endpoint, form, body = pending.request
+        trace = self._command_trace()
+        if trace is not None:
+            trace.last_accepted = trace.verified_no_change = False
+            previous_writes = len(trace.row["writes"])
         try:
             result = await self._request(endpoint, form=form, json_body=body)
         except TemporaryApiError as error:
             if not error.uncertain:
+                if trace is not None:
+                    trace.row["reason"] = (
+                        "api_rejected" if len(trace.row["writes"]) > previous_writes else "api_wait"
+                    )
                 raise HomeAssistantError(str(error)) from error
             pending.uncertain = True
+            if trace is not None:
+                trace.uncertain = True
             self._cache_requires_sync = True
             self._recovery["ambiguous_write_responses"] += 1
             return error
         except (UpdateFailed, ValueError, ConfigEntryAuthFailed, ClientError, TimeoutError) as error:
+            if trace is not None and len(trace.row["writes"]) > previous_writes:
+                trace.row["reason"] = "api_rejected"
             raise HomeAssistantError("Netatmo ha rifiutato il comando o l'accesso non è disponibile") from error
         response_body = result.get("body")
         if result.get("status") != "ok" or (isinstance(response_body, dict) and response_body.get("errors")):
+            if trace is not None:
+                trace.row["reason"] = "api_rejected"
             raise HomeAssistantError("Netatmo non ha confermato il comando")
+        if trace is not None:
+            trace.last_accepted = True
         return None
 
     def _confirmed_push(self, pending):
@@ -859,7 +987,15 @@ class EnhancedCoordinator(DataUpdateCoordinator):
             return after, raw, "api"
         if (pending.kind == "preset" and pending.value == "schedule" and pending.request[0] == "setthermmode"
                 and self._needs_room_return(before, after, raw)):
+            if pending.intermediate_conflict:
+                if (trace := self._command_trace()) is not None:
+                    trace.row["reason"] = "state_changed"
+                return {}, {}, None
             return after, raw, "intermediate"
+        if (trace := self._command_trace()) is not None:
+            trace.verified_no_change = all(
+                state.get(key) == before.get(key) for state in (after, raw) for key in CONTROL_FIELDS
+            )
         return after, raw, None
 
     def _can_resend(self, pending):
@@ -914,16 +1050,19 @@ class EnhancedCoordinator(DataUpdateCoordinator):
 
     def _verified_command(self, pending, after, source):
         self._push_counts[f"commands_confirmed_by_{source}"] += 1
+        if (trace := self._command_trace()) is not None:
+            trace.row["confirmation"] = source
         self._controls.command(pending.label, source, minutes=pending.minutes)
         if pending.kind == "boost":
             self._known_boosts[pending.mid] = (self._boost_context(after), pending.minutes)
 
     def _needs_room_return(self, before, after, raw):
         """Only an API-confirmed intermediate state can lead to a second write."""
+        layers = heating_schedule_layers(before)
         return (
-            bool(raw) and before.get("room_mode") in {"manual", "max"}
-            and all(state.get("season") == before["season"]
-                    and state.get("home_mode") in {"home", "schedule"}
+            layers is not None and layers[0] != "schedule" and layers[1] in HEATING_ROOM_OVERRIDES
+            and all(_same_device(before, state) and state.get("reachable") is not False
+                    and heating_schedule_layers(state) == ("schedule", layers[1])
                     and self._same_override(before, state)
                     for state in (after, raw))
         )

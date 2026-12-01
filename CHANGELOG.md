@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0-rc.2 — Schedule recovery after frost protection
+
+- Uses a room-level return to schedule for local frost protection and a separate home-level command for global frost protection.
+- Labels the Italian climate `schedule` preset **Programma** while preserving the state value and schedule names.
+- Records command paths and outcomes in bounded diagnostics, with optional local retention and an administrative clear action.
+- Adds a controlled Alexa compatibility procedure and expands the field test and migration guides.
+
 ## 1.0.0-rc.1 — Release candidate
 
 - Localizes climate presets, season and mode states in Italian and English and supplies native icons for thermostat states and schedules.

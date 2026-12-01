@@ -3,6 +3,9 @@ BOOST_DURATIONS = (30, 60, 90)
 MANUAL_MAX_MINUTES = 720
 DEADLINE_TOLERANCE_SECONDS = 60
 SEASON_PREFIX = {"heating": "therm", "cooling": "cooling"}
+SCHEDULE_MODES = ("home", "schedule")
+HEATING_HOME_OVERRIDES = ("away", "hg", "off")
+HEATING_ROOM_OVERRIDES = ("manual", "max", "hg")
 
 
 def requested_duration(kind, value):
@@ -20,6 +23,23 @@ def requested_duration(kind, value):
 
 def room_command(hid, rid, **fields):
     return "setstate", None, {"home": {"id": hid, "rooms": [{"id": rid, **fields}]}}
+
+
+def heating_schedule_layers(state):
+    """Return known, consistent home and room modes for a heating schedule command."""
+    home = state.get("home_mode")
+    room = state.get("room_mode")
+    if (state.get("season") != "heating"
+            or home not in SCHEDULE_MODES + HEATING_HOME_OVERRIDES
+            or room not in SCHEDULE_MODES + HEATING_ROOM_OVERRIDES):
+        return None
+    effective = state.get("mode")
+    expected = home if room in SCHEDULE_MODES and home in HEATING_HOME_OVERRIDES else room
+    if effective is not None and effective != expected and not (
+        effective in SCHEDULE_MODES and expected in SCHEDULE_MODES
+    ):
+        return None
+    return tuple("schedule" if mode in SCHEDULE_MODES else mode for mode in (home, room))
 
 
 def command(state, kind, value, *, deadline=None):
@@ -54,12 +74,17 @@ def command(state, kind, value, *, deadline=None):
             raise ValueError("Lo spegnimento della stanza è disponibile in raffrescamento")
         return room_command(hid, rid, cooling_setpoint_mode="off")
     if kind == "preset":
-        if season == "cooling" and value == "schedule" and state.get("home_mode") in {"home", "schedule"}:
+        if season == "cooling" and value == "schedule" and state.get("home_mode") in SCHEDULE_MODES:
             return room_command(hid, rid, cooling_setpoint_mode="home")
         if season != "heating" or value not in {"schedule", "away", "hg"}:
             raise ValueError("Modalità non ancora abilitata per questa stagione")
-        if value == "schedule" and state.get("room_mode") in {"manual", "max"} and state.get("home_mode") in {"schedule", "home"}:
-            return room_command(hid, rid, therm_setpoint_mode="home")
+        if value == "schedule":
+            layers = heating_schedule_layers(state)
+            if layers is None:
+                raise ValueError("Modalità abitazione o stanza non confermata")
+            home, room = layers
+            if home == "schedule" and room in HEATING_ROOM_OVERRIDES:
+                return room_command(hid, rid, therm_setpoint_mode="home")
         return "setthermmode", {"home_id": hid, "mode": value}, None
     if kind == "schedule":
         sid = state["schedule_options"].get(value)
@@ -89,9 +114,9 @@ def confirmed(before, after, kind, value, *, deadline=None):
         return after.get("room_mode") == "off"
     if kind == "preset":
         if value == "schedule":
-            return (after.get("mode") in {"home", "schedule"}
-                    and after.get("room_mode") in {"home", "schedule"}
-                    and after.get("home_mode") in {"home", "schedule"})
+            return (after.get("mode") in SCHEDULE_MODES
+                    and after.get("room_mode") in SCHEDULE_MODES
+                    and after.get("home_mode") in SCHEDULE_MODES)
         return after.get("mode") == value
     if kind == "schedule":
         return after.get("active_schedule_id") == before.get("schedule_options", {}).get(value)

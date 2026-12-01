@@ -16,10 +16,14 @@
   "options": {
     "step": {
       "init": {
-        "title": "Impostazioni webhook",
+        "title": "Webhook e diagnostica",
         "description": "Scegli come le notifiche Netatmo aggiornano Home Assistant. L’aggiornamento diretto è sperimentale e mantiene il polling API di riserva.",
         "data": {
-          "webhook_mode": "Modalità webhook"
+          "webhook_mode": "Modalità webhook",
+          "persist_command_history": "Conserva lo storico diagnostico dei comandi"
+        },
+        "data_description": {
+          "persist_command_history": "Conserva localmente fino a 100 operazioni pseudonimizzate per 48 ore, anche dopo un riavvio."
         }
       }
     }
@@ -40,7 +44,7 @@
         "state_attributes": {
           "preset_mode": {
             "state": {
-              "schedule": "Programmazione",
+              "schedule": "Programma",
               "home": "Programmazione",
               "away": "Fuori casa",
               "frost_guard": "Antigelo",
@@ -135,6 +139,10 @@
           "description": "Durata della regolazione manuale in minuti interi, da 1 a 720."
         }
       }
+    },
+    "clear_command_history": {
+      "name": "Cancella lo storico dei comandi",
+      "description": "Elimina lo storico diagnostico dalla memoria e dall’archivio locale delle voci caricate."
     }
   },
   "exceptions": {
@@ -143,6 +151,18 @@
     },
     "command_unconfirmed": {
       "message": "Esito del comando non confermato. Controlla lo Smarther o l’app prima di ripeterlo."
+    },
+    "command_scope_unconfirmed": {
+      "message": "Impossibile verificare la modalità dell’abitazione e della stanza. Aggiorna i dati e riprova."
+    },
+    "command_superseded": {
+      "message": "Un comando più recente ha interrotto questa operazione."
+    },
+    "command_state_changed": {
+      "message": "Lo stato o la stagione sono cambiati. Controlla i valori e riprova."
+    },
+    "clear_command_history_failed": {
+      "message": "Impossibile cancellare lo storico dei comandi salvato."
     }
   },
   "application_credentials": {

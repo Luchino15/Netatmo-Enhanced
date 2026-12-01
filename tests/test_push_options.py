@@ -1,6 +1,7 @@
 """Verify config entry options against the installed Home Assistant Core."""
 
 from tempfile import TemporaryDirectory
+from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
@@ -12,6 +13,7 @@ if HA_AVAILABLE:
     from homeassistant.core import HomeAssistant
 
     from custom_components import netatmo_enhanced as integration
+    from custom_components.netatmo_enhanced.command_history import CommandHistory, PERSIST_COMMAND_HISTORY
     from custom_components.netatmo_enhanced.config_flow import NetatmoEnhancedFlow
     from custom_components.netatmo_enhanced.const import DOMAIN, SCOPES
     from custom_components.netatmo_enhanced.webhook_core import (
@@ -38,6 +40,7 @@ class WebhookOptionsTests(unittest.IsolatedAsyncioTestCase):
         oauth = SimpleNamespace(implementation=SimpleNamespace(client_secret=SECRET))
         coordinator = SimpleNamespace(
             oauth=oauth,
+            command_history=CommandHistory(),
             async_config_entry_first_refresh=AsyncMock(),
             async_set_cloud_push=Mock(),
             async_webhook_request=AsyncMock(return_value=(200, {"body": [{"url": CALLBACK}]})),
@@ -55,25 +58,32 @@ class WebhookOptionsTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(await integration.async_setup_entry(hass, entry))
         self.addAsyncCleanup(entry._async_process_on_unload, hass)
+        self.addAsyncCleanup(coordinator.command_history.async_close)
         adapter = coordinator.webhook_v1
         await adapter._registration_task
         self.assertEqual(adapter.mode, MODE_REFRESH)
 
-        for next_mode in (MODE_PUSH, MODE_RECEIVE, MODE_REFRESH, MODE_OFF, MODE_PUSH):
+        for next_mode, persist in ((MODE_PUSH, False), (MODE_RECEIVE, False), (MODE_REFRESH, False),
+                                   (MODE_OFF, False), (MODE_PUSH, True), (MODE_PUSH, False)):
             form = await hass.config_entries.options.async_init(entry.entry_id)
             schema = form["data_schema"]
             self.assertEqual(schema({})[MODE_KEY], entry.options[MODE_KEY])
+            self.assertEqual(schema({})[PERSIST_COMMAND_HISTORY],
+                             entry.options.get(PERSIST_COMMAND_HISTORY, False))
             for available_mode in (MODE_OFF, MODE_RECEIVE, MODE_REFRESH, MODE_PUSH):
                 self.assertEqual(schema({MODE_KEY: available_mode})[MODE_KEY], available_mode)
             with self.assertRaises(data_entry_flow.InvalidData):
                 await hass.config_entries.options.async_configure(form["flow_id"], {MODE_KEY: "invalid"})
-            result = await hass.config_entries.options.async_configure(form["flow_id"], {MODE_KEY: next_mode})
+            result = await hass.config_entries.options.async_configure(
+                form["flow_id"], {MODE_KEY: next_mode, PERSIST_COMMAND_HISTORY: persist},
+            )
             self.assertIs(result["type"], data_entry_flow.FlowResultType.CREATE_ENTRY)
             await hass.async_block_till_done()
             self.assertEqual(adapter.mode, next_mode)
             self.assertTrue(entry.options["other_option"])
             self.assertEqual(entry.data["enhanced_webhook_id"], "synthetic")
             self.assertIs(entry.runtime_data, coordinator)
+            self.assertEqual(coordinator.command_history.snapshot()["persistence_enabled"], persist)
 
         await adapter._registration_task
         self.assertEqual([request.args[3] for request in register.call_args_list], ["synthetic", "synthetic"])
@@ -82,3 +92,13 @@ class WebhookOptionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(coordinator.async_set_cloud_push.call_args_list, [call(True), call(False), call(True)])
         coordinator.async_config_entry_first_refresh.assert_awaited_once()
         reload_entry.assert_not_called()
+
+        self.assertTrue(await integration.async_setup(hass, {}))
+        trace = coordinator.command_history.start("preset", "schedule", {"season": "heating"})
+        coordinator.command_history.append(trace, "confirmed", {"season": "heating"})
+        orphaned_store = integration.create_store(hass, entry.entry_id)
+        await orphaned_store.async_save({"records": coordinator.command_history.snapshot()["current_session"]})
+        self.assertTrue(Path(orphaned_store.path).exists())
+        await hass.services.async_call(DOMAIN, "clear_command_history", blocking=True)
+        self.assertEqual(coordinator.command_history.snapshot()["current_session"], [])
+        self.assertFalse(Path(orphaned_store.path).exists())

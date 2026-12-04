@@ -20,6 +20,8 @@ LIMIT = 100
 RETENTION_SECONDS = 48 * 60 * 60
 SAVE_DELAY = 120
 MAX_WRITES = 8
+MAX_APPLICATION_ERROR_CODES = 4
+MAX_APPLICATION_ERROR_CODE = 9999
 
 ACTIONS = frozenset({
     "preset", "schedule", "temperature", "temperature_duration",
@@ -29,12 +31,17 @@ ENDPOINTS = frozenset({"setstate", "setthermmode", "switchhomeschedule"})
 SEASONS = frozenset({"heating", "cooling"})
 PROOFS = frozenset({"push", "api"})
 HTTP_OUTCOMES = frozenset({"success", "http_error", "invalid_response", "timeout", "transport_error", "cancelled"})
-RESULTS = frozenset({"not_sent", "rejected", "accepted_no_effect_observed", "unconfirmed", "confirmed", "superseded"})
+APPLICATION_OUTCOMES = frozenset({"accepted", "rejected", "unknown"})
+WRITE_STAGES = frozenset({"release_local_frost_guard", "activate_boost"})
+RESULTS = frozenset({
+    "not_sent", "rejected", "accepted_no_effect_observed", "unconfirmed",
+    "confirmed", "superseded", "partial",
+})
 REASONS = frozenset({
     "preflight_unavailable", "unknown_control_state", "state_changed", "newer_request",
     "network_or_api_uncertain", "api_rejected", "command_cancelled",
     "no_change_in_verification", "no_verification", "intermediate_not_confirmed", "command_not_sent",
-    "api_wait",
+    "api_wait", "local_frost_guard_release_unconfirmed", "boost_activation_not_confirmed",
 })
 CONTROL_KEYS = ("home_mode", "room_mode", "effective_mode")
 
@@ -69,6 +76,32 @@ def _parameters(data):
     return result
 
 
+def _error_codes(values):
+    """Keep distinct numeric application codes with a fixed storage bound."""
+    codes = []
+    for value in values:
+        if type(value) is int and 0 <= value <= MAX_APPLICATION_ERROR_CODE and value not in codes:
+            codes.append(value)
+            if len(codes) == MAX_APPLICATION_ERROR_CODES:
+                break
+    return codes
+
+
+def _application_error_codes(response):
+    """Read only the code keys in recognized Netatmo error envelopes."""
+    if not isinstance(response, dict):
+        return []
+    error = response.get("error")
+    body = response.get("body")
+    errors = body.get("errors") if isinstance(body, dict) else None
+    details = [error]
+    if isinstance(errors, list):
+        details.extend(errors[:MAX_APPLICATION_ERROR_CODES])
+    elif isinstance(errors, dict):
+        details.append(errors)
+    return _error_codes(item.get("code") for item in details if isinstance(item, dict))
+
+
 def _write(data):
     endpoint = data.get("endpoint")
     if not _choice(endpoint, ENDPOINTS):
@@ -79,8 +112,14 @@ def _write(data):
         result["parameters"] = _parameters(parameters)
     if type(data.get("http_status")) is int and 100 <= data["http_status"] <= 599:
         result["http_status"] = data["http_status"]
-    if _choice(data.get("http_outcome"), HTTP_OUTCOMES):
-        result["http_outcome"] = data["http_outcome"]
+    for key, choices in (("http_outcome", HTTP_OUTCOMES), ("application_outcome", APPLICATION_OUTCOMES),
+                         ("stage", WRITE_STAGES)):
+        if _choice(data.get(key), choices):
+            result[key] = data[key]
+    error_codes = data.get("application_error_codes")
+    if result.get("application_outcome") == "rejected" and isinstance(error_codes, list):
+        if codes := _error_codes(error_codes[:MAX_APPLICATION_ERROR_CODES]):
+            result["application_error_codes"] = codes
     return result
 
 
@@ -101,7 +140,7 @@ def _sanitize(row, now):
         return None
     result = {"operation_id": operation_id, "at_utc": recorded.astimezone(UTC).isoformat(), "result": row["result"]}
     for key, values in (("action", ACTIONS), ("origin", {"home_assistant"}), ("confirmation", PROOFS),
-                        ("reason", REASONS)):
+                        ("intermediate_confirmation", PROOFS), ("reason", REASONS)):
         if _choice(row.get(key), values):
             result[key] = row[key]
     for key in ("before", "after", "intermediate"):
@@ -158,19 +197,37 @@ class CommandTrace:
     def phase(self, phase, state):
         self.row[phase] = _operating_state(state)
 
+    def intermediate(self, state, proof):
+        """Record a confirmed stage without counting it as final confirmation."""
+        if _choice(proof, PROOFS):
+            self.phase("intermediate", state)
+            self.row["intermediate_confirmation"] = proof
+            self.row.pop("confirmation", None)
+            self.row.pop("reason", None)
+            self.uncertain = False
+
+    def resolve_cycle(self, kind, value):
+        if self.row.get("action") != "cycle_boost":
+            return
+        if kind == "boost":
+            self.row["requested"] = _parameters({"mode": "max", "duration_minutes": value})
+        elif kind == "stop_boost":
+            self.row["requested"] = {"mode": "home"}
+
     def select(self, endpoint):
         routes = self.row["selected_endpoints"]
         if len(routes) < MAX_WRITES:
             routes.append(endpoint)
 
-    def http(self, endpoint, form, body, status, outcome, retrying, duration_minutes=None):
+    def http(self, endpoint, form, body, status, outcome, retrying, duration_minutes=None, *, stage=None):
         self.row["http_request_count"] += 1
         if endpoint not in ENDPOINTS:
             return
         parameters = {"duration_minutes": duration_minutes}
         if endpoint == "setstate" and isinstance(body, Mapping):
-            rooms = body.get("home", {}).get("rooms", [])
-            room = rooms[0] if rooms else {}
+            home = body.get("home")
+            rooms = home.get("rooms") if isinstance(home, Mapping) else None
+            room = rooms[0] if isinstance(rooms, list) and rooms and isinstance(rooms[0], Mapping) else {}
             for prefix in ("therm", "cooling"):
                 if f"{prefix}_setpoint_mode" in room:
                     parameters.update(mode=room[f"{prefix}_setpoint_mode"],
@@ -180,8 +237,19 @@ class CommandTrace:
             parameters["mode"] = form.get("mode")
         if len(self.row["writes"]) < MAX_WRITES:
             self.row["writes"].append(_write({"endpoint": endpoint, "parameters": parameters,
-                                            "http_status": status, "http_outcome": outcome}))
+                                            "http_status": status, "http_outcome": outcome,
+                                            "stage": stage}))
         self.row["retry_count"] += int(bool(retrying))
+
+    def application(self, outcome, response=None):
+        """Annotate the last recorded write, independently of HTTP status."""
+        if not self.row["writes"] or not _choice(outcome, APPLICATION_OUTCOMES):
+            return
+        write = self.row["writes"][-1]
+        write["application_outcome"] = outcome
+        write.pop("application_error_codes", None)
+        if outcome == "rejected" and (codes := _application_error_codes(response)):
+            write["application_error_codes"] = codes
 
     def finish(self, result, state, reason=None):
         self.phase("after", state)
@@ -193,6 +261,10 @@ class CommandTrace:
         return self.row
 
     def failed(self, reason):
+        if "intermediate_confirmation" in self.row:
+            if reason is None and self.uncertain:
+                reason = "network_or_api_uncertain"
+            return "partial", reason or "boost_activation_not_confirmed"
         if reason == "newer_request":
             return "superseded", reason
         if not self.row["writes"]:
@@ -338,8 +410,17 @@ class CommandHistory:
 
 
 def create_store(hass, entry_id):
-    """The name stays stable across reloads without embedding the entry identifier."""
+    """Reuse a Store and its write lock across reloads of this entry."""
     from homeassistant.helpers.storage import Store
 
-    key = hashlib.sha256(entry_id.encode()).hexdigest()[:24]
-    return Store(hass, 1, f"{DOMAIN}.commands.{key}", private=True, atomic_writes=True)
+    stores = hass.data.setdefault(f"{DOMAIN}_command_stores", {})
+    if entry_id not in stores:
+        key = hashlib.sha256(entry_id.encode()).hexdigest()[:24]
+        stores[entry_id] = Store(hass, 1, f"{DOMAIN}.commands.{key}", private=True, atomic_writes=True)
+    return stores[entry_id]
+
+
+async def async_remove_store(hass, entry_id):
+    """Cancel delayed saves and remove the archive under the same Store lock."""
+    await create_store(hass, entry_id).async_remove()
+    hass.data[f"{DOMAIN}_command_stores"].pop(entry_id, None)

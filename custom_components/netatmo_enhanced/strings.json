@@ -163,6 +163,12 @@
     },
     "clear_command_history_failed": {
       "message": "Unable to clear the saved command history."
+    },
+    "command_boost_release_unconfirmed": {
+      "message": "The return to Schedule could not be confirmed. Boost was not sent."
+    },
+    "command_boost_activation_incomplete": {
+      "message": "The return to Schedule was confirmed, but Boost could not be confirmed. Check the Smarther."
     }
   },
   "application_credentials": {

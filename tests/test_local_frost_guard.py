@@ -48,6 +48,9 @@ class LocalFrostGuardTests(unittest.IsolatedAsyncioTestCase):
             elif endpoint == "setstate":
                 for values in kwargs["json"]["home"]["rooms"]:
                     room = next(room for room in h.status["rooms"] if room["id"] == values["id"])
+                    # The device can reject this transition inside an HTTP 200 response.
+                    if values["therm_setpoint_mode"] == "max" and room["therm_setpoint_mode"] == "hg":
+                        return 200, {"status": "ok", "body": {"errors": [{}]}}, {}
                     room.update(values)
                     if values["therm_setpoint_mode"] == "home":
                         room.update(therm_setpoint_temperature=19.5, therm_setpoint_end_time=None)
@@ -254,8 +257,10 @@ class LocalFrostGuardTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_mode(h, "schedule", "max", "max")
             await h.coordinator.async_command(MODULE, "cycle_boost", None)
 
-        self.assertEqual([endpoint for endpoint, _ in self.writes(h)], ["setstate"] * 4)
-        self.assert_local_auto(self.writes(h)[-1])
+        writes = self.writes(h)
+        self.assertEqual([endpoint for endpoint, _ in writes], ["setstate"] * 5)
+        self.assert_local_auto(writes[0])
+        self.assert_local_auto(writes[-1])
         self.assert_mode(h, "schedule", "home", "home")
         self.assertIsNone(h.state[MODULE]["setpoint_end_time"])
 

@@ -6,7 +6,8 @@ import importlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from time import time
+from types import MappingProxyType, SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -48,6 +49,62 @@ class CommandHistoryTests(IsolatedAsyncioTestCase):
             async_load=AsyncMock(return_value={"records": records}),
             async_save=AsyncMock(), async_delay_save=Mock(), async_remove=AsyncMock(),
         )
+
+    async def test_staged_boost_records_transport_application_and_partial_result_separately(self):
+        history = self.make_history()
+        frost = {**STATE, "room_mode": "hg", "mode": "hg"}
+        auto = {**STATE, "mode": "home"}
+        trace = self.start_trace(history, action="cycle_boost", value=None, state=frost)
+        trace.resolve_cycle("boost", 30)
+        trace.http("homesdata", None, None, 200, "success", False)
+        trace.http("setstate", None, {"home": {"rooms": [{"therm_setpoint_mode": "home"}]}},
+                   200, "success", False, stage="release_local_frost_guard")
+        trace.application("accepted")
+        trace.row["confirmation"] = "push"
+        trace.intermediate(auto, "push")
+        trace.http("setstate", None, {"home": {"rooms": [{
+            "therm_setpoint_mode": "max", "therm_setpoint_end_time": 2_000_000_000,
+        }]}}, 200, "success", False, 30, stage="activate_boost")
+        trace.application("rejected", {
+            "access_token": "fixture-oauth-token",
+            "error": {"code": 17, "message": "fixture-private-error"},
+            "body": {"errors": [
+                {"code": "fixture-code-string"},
+                {"code": True},
+                {"code": 50_000_000},
+                {"code": 31, "room_id": "fixture-room-id"},
+            ], "code": 44},
+        })
+        result, reason = trace.failed("api_rejected")
+        history.append(trace, result, auto, reason)
+        row, = history.snapshot()["current_session"]
+        self.assertEqual(row["action"], "cycle_boost")
+        self.assertEqual(row["requested"], {"mode": "max", "duration_minutes": 30})
+        self.assertEqual(row["result"], "partial")
+        self.assertEqual(row["reason"], "api_rejected")
+        self.assertEqual(row["intermediate_confirmation"], "push")
+        self.assertNotIn("confirmation", row)
+        self.assertEqual(row["before"]["room_mode"], "hg")
+        self.assertEqual(row["after"], row["intermediate"])
+        self.assertEqual(row["http_request_count"], 3)
+        release, boost = row["writes"]
+        self.assertEqual((release["stage"], boost["stage"]), ("release_local_frost_guard", "activate_boost"))
+        self.assertEqual((release["http_status"], boost["http_status"]), (200, 200))
+        self.assertEqual((release["application_outcome"], boost["application_outcome"]), ("accepted", "rejected"))
+        self.assertEqual(boost["application_error_codes"], [17, 31])
+        self.assertNotIn("fixture-", json.dumps(row))
+        loaded = self.make_history()
+        await loaded.async_set_store(self.store([row]))
+        self.assertEqual(loaded.snapshot()["previous_sessions"], [row])
+
+    async def test_rc2_write_history_without_application_fields_round_trips_unchanged(self):
+        history = self.make_history()
+        row = archived(1, writes=[{
+            "endpoint": "setstate", "parameters": {"mode": "home"}, "http_status": 200,
+            "http_outcome": "success",
+        }], action="preset", requested={"mode": "schedule"}, confirmation="push")
+        await history.async_set_store(self.store([row]))
+        self.assertEqual(history.snapshot()["previous_sessions"], [row])
 
     async def test_memory_only_by_default_is_bounded_and_clear_rejects_pending_trace(self):
         history = self.make_history()
@@ -232,3 +289,131 @@ class CommandHistoryTests(IsolatedAsyncioTestCase):
             self.assertEqual(second.snapshot()["previous_sessions"], [])
             await second.async_close()
             self.assertFalse(archive.exists())
+
+
+@skipUnless(HA_AVAILABLE, "requires Home Assistant Core config entries and Store")
+class ArchiveLifecycleTests(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from homeassistant import bootstrap, config_entries, loader
+        from homeassistant.core import HomeAssistant
+        from homeassistant.helpers import config_entry_oauth2_flow as oauth
+
+        from custom_components.netatmo_enhanced import command_history, coordinator
+        from custom_components.netatmo_enhanced.const import DOMAIN, SCOPES
+
+        config = Path(self.enterContext(TemporaryDirectory()))
+        (config / "custom_components").symlink_to(
+            Path(__file__).resolve().parents[1] / "custom_components", target_is_directory=True,
+        )
+        self.module = command_history
+        self.hass = HomeAssistant(str(config))
+        self.addCleanup(self.hass.import_executor.shutdown)
+        self.hass.config_entries = config_entries.ConfigEntries(self.hass, {})
+        self.hass.config.components.add(DOMAIN)
+        loader.async_setup(self.hass)
+        self.assertTrue(await bootstrap.async_load_base_functionality(self.hass))
+        self.config_entries = self.hass.config_entries
+        self.make_entry = config_entries.ConfigEntry
+        self.loaded = config_entries.ConfigEntryState.LOADED
+        self.enterContext(patch.object(self.config_entries, "async_forward_entry_setups", AsyncMock()))
+        self.enterContext(patch.object(self.config_entries, "async_unload_platforms", AsyncMock(return_value=True)))
+        self.enterContext(patch.object(coordinator, "async_get_clientsession", Mock()))
+        self.enterContext(patch.object(coordinator.EnhancedCoordinator, "_request",
+                                       AsyncMock(side_effect=AssertionError("Unexpected Netatmo transport"))))
+        self.enterContext(patch.object(coordinator.EnhancedCoordinator, "_read_snapshots",
+                                       AsyncMock(return_value={"synthetic-module": STATE})))
+        implementation = oauth.LocalOAuth2Implementation(
+            self.hass, "offline-app", "offline-client", "offline-secret",
+            "https://example.test/authorize", "https://example.test/token",
+        )
+        oauth.async_register_implementation(self.hass, DOMAIN, implementation)
+        self.scope = sorted(SCOPES)
+        self.domain = DOMAIN
+
+    async def add_entry(self, entry_id):
+        entry = self.make_entry(
+            domain=self.domain, entry_id=entry_id, title="Offline thermostat", source="user",
+            data={"auth_implementation": "offline-app", "token": {
+                "scope": self.scope, "access_token": "offline-token", "expires_at": time() + 3600,
+            }},
+            options={self.module.PERSIST_COMMAND_HISTORY: True}, version=1, minor_version=1,
+            unique_id=entry_id, discovery_keys=MappingProxyType({}), subentries_data=None,
+        )
+        await self.config_entries.async_add(entry)
+        self.assertIs(entry.state, self.loaded)
+        self.addAsyncCleanup(self.unload_entry, entry_id)
+        return entry
+
+    async def unload_entry(self, entry_id):
+        if self.config_entries.async_get_entry(entry_id) is not None:
+            await self.config_entries.async_unload(entry_id)
+
+    @staticmethod
+    def record(history):
+        trace = history.start("preset", "schedule", STATE)
+        history.append(trace, "confirmed", STATE)
+        return trace.row["operation_id"]
+
+    async def test_native_reload_preserves_archive_and_removal_clears_only_the_selected_entry(self):
+        removed = await self.add_entry("synthetic-removed-entry")
+        retained = await self.add_entry("synthetic-retained-entry")
+        removed_store = self.module.create_store(self.hass, removed.entry_id)
+        retained_store = self.module.create_store(self.hass, retained.entry_id)
+        removed_path, retained_path = Path(removed_store.path), Path(retained_store.path)
+        removed_record = self.record(removed.runtime_data.command_history)
+        retained_record = self.record(retained.runtime_data.command_history)
+
+        for entry in (removed, retained):
+            self.assertTrue(await self.config_entries.async_reload(entry.entry_id))
+            self.assertIs(entry.state, self.loaded)
+            self.assertEqual(entry.runtime_data.command_history.snapshot()["current_session"], [])
+        self.assertEqual(removed.runtime_data.command_history.snapshot()["previous_sessions"][0]["operation_id"],
+                         removed_record)
+        self.assertEqual(retained.runtime_data.command_history.snapshot()["previous_sessions"][0]["operation_id"],
+                         retained_record)
+        self.assertTrue(removed_path.is_file())
+        retained_archive = retained_path.read_bytes()
+
+        self.assertEqual(await self.config_entries.async_remove(removed.entry_id), {"require_restart": False})
+        self.assertIsNone(self.config_entries.async_get_entry(removed.entry_id))
+        self.assertFalse(removed_path.exists())
+        self.assertIs(self.config_entries.async_get_entry(retained.entry_id), retained)
+        self.assertIs(retained.state, self.loaded)
+        self.assertEqual(retained_path.read_bytes(), retained_archive)
+
+    async def test_native_removal_waits_for_an_inflight_delayed_save(self):
+        entry = await self.add_entry("synthetic-entry-with-save")
+        history = entry.runtime_data.command_history
+        store = self.module.create_store(self.hass, entry.entry_id)
+        archive = Path(store.path)
+        saving = asyncio.Event()
+        release_save = asyncio.Event()
+        removing = asyncio.Event()
+        actual_write = store._io.async_write
+        actual_remove = store.async_remove
+
+        async def hold_write(mode, payload):
+            saving.set()
+            await release_save.wait()
+            await actual_write(mode, payload)
+
+        async def mark_removal():
+            removing.set()
+            await actual_remove()
+
+        with (patch.object(self.module, "SAVE_DELAY", 0),
+              patch.object(store._io, "async_write", hold_write),
+              patch.object(store, "async_remove", mark_removal)):
+            self.record(history)
+            await asyncio.wait_for(saving.wait(), 5)
+            delete = asyncio.create_task(self.config_entries.async_remove(entry.entry_id))
+            try:
+                await asyncio.wait_for(removing.wait(), 5)
+                self.assertFalse(delete.done())
+            finally:
+                release_save.set()
+                self.assertEqual(await asyncio.wait_for(delete, 5), {"require_restart": False})
+
+        self.record(history)
+        await self.hass.async_block_till_done()
+        self.assertFalse(archive.exists())

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0-rc.3 — Boost after local frost protection
+
+- Restores the room’s schedule and verifies that intermediate state before starting Boost in heating when the home is scheduled and the room is in local frost protection.
+- Records the two confirmations and partial completion in one diagnostic operation. The Boost duration starts at the Boost write.
+- Removes the associated command history archive when a config entry is permanently deleted.
+- Adds a focused winter field test and updates Alexa compatibility with the RC2 device results.
+
 ## 1.0.0-rc.2 — Schedule recovery after frost protection
 
 - Uses a room-level return to schedule for local frost protection and a separate home-level command for global frost protection.

@@ -5,7 +5,7 @@ from homeassistant.helpers.config_entry_oauth2_flow import (
     OAuth2Session, async_get_config_entry_implementation,
 )
 from homeassistant.exceptions import ConfigEntryAuthFailed
-from .command_history import PERSIST_COMMAND_HISTORY, create_store
+from .command_history import PERSIST_COMMAND_HISTORY, async_remove_store, create_store
 from .const import SCOPES, token_scopes
 from .coordinator import EnhancedCoordinator
 from .services import async_setup_services
@@ -59,3 +59,10 @@ async def async_unload_entry(hass, entry):
         return False
     await entry.runtime_data.command_history.async_close()
     return True
+
+
+async def async_remove_entry(hass, entry):
+    """Permanently remove only this config entry's private archive."""
+    if (coordinator := getattr(entry, "runtime_data", None)) is not None:
+        await coordinator.command_history.async_close()
+    await async_remove_store(hass, entry.entry_id)

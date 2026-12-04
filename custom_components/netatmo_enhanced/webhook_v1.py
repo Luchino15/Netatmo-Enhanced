@@ -136,11 +136,14 @@ class WebhookV1:
             _LOGGER.warning("Registrazione webhook Netatmo Enhanced: %s", self.registration)
 
     @property
-    def command_cache_ready(self):
+    def push_available(self):
         return (self.mode == MODE_PUSH and self._id is not None
                 and self.registration in _VERIFIED_REGISTRATIONS
-                and not self.receiver.counts["webhook_deletion"]
-                and not self._pending and not self._refreshing)
+                and not self.receiver.counts["webhook_deletion"])
+
+    @property
+    def command_cache_ready(self):
+        return self.push_available and not self._pending and not self._refreshing
 
     async def _handle(self, _hass, _webhook_id, request):
         registration_id, receiver = self._id, self.receiver

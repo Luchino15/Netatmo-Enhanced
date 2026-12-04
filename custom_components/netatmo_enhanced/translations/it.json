@@ -163,6 +163,12 @@
     },
     "clear_command_history_failed": {
       "message": "Impossibile cancellare lo storico dei comandi salvato."
+    },
+    "command_boost_release_unconfirmed": {
+      "message": "Ritorno a Programma non confermato. Il comando Boost non è stato inviato."
+    },
+    "command_boost_activation_incomplete": {
+      "message": "Ritorno a Programma confermato. Controlla lo Smarther per verificare lo stato del Boost."
     }
   },
   "application_credentials": {

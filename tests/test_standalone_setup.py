@@ -166,7 +166,7 @@ class StandaloneSetupTests(unittest.IsolatedAsyncioTestCase):
         self.assert_only_registration_reads()
         self.assertEqual(await self.deliver(500, 62), 200)
         self.assertEqual(entry.runtime_data.data[MODULE]["humidity"], 62)
-        identities = {entity.unique_id: entity.device_info["identifiers"] for entity in self.entities}
+        identities = {entity.unique_id: entity.device_info.identifiers for entity in self.entities}
         self.assertEqual({item.domain for item in self.hass.config_entries.async_entries()}, {DOMAIN})
 
         self.assertTrue(await integration.async_unload_entry(self.hass, entry))
@@ -180,7 +180,7 @@ class StandaloneSetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(restored.runtime_data.oauth.implementation, self.implementation)
         self.assertEqual(restored.data, entry.data)
         self.assertEqual(restored.options, entry.options)
-        self.assertEqual({entity.unique_id: entity.device_info["identifiers"]
+        self.assertEqual({entity.unique_id: entity.device_info.identifiers
                           for entity in self.entities}, identities)
         self.assertEqual(restored.runtime_data.data[MODULE]["humidity"], 52)
         self.assertEqual(await self.deliver(2, 57), 200)

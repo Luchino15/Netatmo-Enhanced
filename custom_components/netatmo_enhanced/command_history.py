@@ -44,6 +44,23 @@ REASONS = frozenset({
     "api_wait", "local_frost_guard_release_unconfirmed", "boost_activation_not_confirmed",
 })
 CONTROL_KEYS = ("home_mode", "room_mode", "effective_mode")
+GUARD_REASONS = frozenset({
+    "device_unreachable", "reachability_undeclared", "unknown_initial_state",
+    "incompatible_home_mode", "incompatible_room_mode", "inconsistent_effective_mode",
+    "api_state_mismatch", "season_changed", "schedule_changed", "device_or_room_changed",
+    "newer_request", "intent_invalidated", "webhook_interrupted", "api_refresh_failed",
+    "intermediate_not_confirmed", "external_state_changed", "final_not_confirmed",
+    "retry_deadline_expired",
+})
+GUARD_STAGES = frozenset({
+    "preflight", "release_local_frost_guard", "intermediate", "activate_boost",
+    "final_confirmation", "retry_release", "retry_boost",
+})
+REACHABILITY_PHASES = (
+    "initial", "raw_api", "published", "intermediate", "before_activation", "before_activation_api", "final",
+)
+REACHABILITY_STATES = frozenset({"reachable", "unreachable", "unknown"})
+REACHABILITY_SOURCES = frozenset({"missing", "null", "invalid"})
 
 
 def _number(value, lower, upper):
@@ -63,6 +80,19 @@ def _control(state):
 
 def _operating_state(state):
     return _control({**state, "effective_mode": state.get("mode")})
+
+
+def _reachability(state):
+    projected = {}
+    for phase in REACHABILITY_PHASES:
+        reading = state.get(phase)
+        if not isinstance(reading, dict) or not _choice(reading.get("status"), REACHABILITY_STATES):
+            continue
+        item = {"status": reading["status"]}
+        if item["status"] == "unknown" and _choice(reading.get("source"), REACHABILITY_SOURCES):
+            item["source"] = reading["source"]
+        projected[phase] = item
+    return projected
 
 
 def _parameters(data):
@@ -159,6 +189,14 @@ def _sanitize(row, now):
             result[key] = row[key]
     if type(row.get("used_preflight_cache")) is bool:
         result["used_preflight_cache"] = row["used_preflight_cache"]
+    if type(row.get("preflight_coherent")) is bool:
+        result["preflight_coherent"] = row["preflight_coherent"]
+    if (row["result"] != "confirmed" and _choice(row.get("guard_reason"), GUARD_REASONS)
+            and _choice(row.get("guard_stage"), GUARD_STAGES)):
+        result["guard_reason"] = row["guard_reason"]
+        result["guard_stage"] = row["guard_stage"]
+    if isinstance(row.get("reachability"), dict) and (observed := _reachability(row["reachability"])):
+        result["reachability"] = observed
     return result
 
 
@@ -197,10 +235,35 @@ class CommandTrace:
     def phase(self, phase, state):
         self.row[phase] = _operating_state(state)
 
+    def observe_reachability(self, phase, state):
+        if not _choice(phase, REACHABILITY_PHASES):
+            return
+        state = state if isinstance(state, Mapping) else {}
+        value = state.get("reachable")
+        status = "reachable" if value is True else "unreachable" if value is False else "unknown"
+        reading = {"status": status}
+        source = state.get("reachable_source")
+        if status == "unknown" and _choice(source, REACHABILITY_SOURCES):
+            reading["source"] = source
+        self.row.setdefault("reachability", {})[phase] = reading
+
+    def preflight_coherence(self, coherent):
+        if type(coherent) is bool:
+            self.row["preflight_coherent"] = coherent
+
+    def guard(self, reason, stage):
+        """Record the first verified guard that prevented progress."""
+        if (_choice(reason, GUARD_REASONS) and _choice(stage, GUARD_STAGES)
+                and "guard_reason" not in self.row):
+            self.row["guard_reason"] = reason
+            self.row["guard_stage"] = stage
+
     def intermediate(self, state, proof):
         """Record a confirmed stage without counting it as final confirmation."""
         if _choice(proof, PROOFS):
             self.phase("intermediate", state)
+            if "reachability" in self.row:
+                self.observe_reachability("intermediate", state)
             self.row["intermediate_confirmation"] = proof
             self.row.pop("confirmation", None)
             self.row.pop("reason", None)
@@ -253,6 +316,8 @@ class CommandTrace:
 
     def finish(self, result, state, reason=None):
         self.phase("after", state)
+        if "reachability" in self.row:
+            self.observe_reachability("final", state)
         self.row.update(result=result, duration_ms=elapsed_ms(self.started, monotonic()))
         if reason is not None:
             self.row["reason"] = reason

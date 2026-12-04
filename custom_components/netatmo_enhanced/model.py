@@ -40,6 +40,7 @@ def snapshot(topology, status, room, module):
     humidity = number(r.get("humidity"))
     if humidity is not None and not 0 <= humidity <= 100:
         humidity = None
+    reachable = m.get("reachable")
     state = {
         "home_id": topology["id"],
         "room_id": rid,
@@ -48,9 +49,14 @@ def snapshot(topology, status, room, module):
         "season": season,
         "current_temperature": number(r.get("therm_measured_temperature")),
         "humidity": humidity,
-        "reachable": m.get("reachable") if type(m.get("reachable")) is bool else None,
+        "reachable": reachable if type(reachable) is bool else None,
         "room_name": room.get("name") or "Smarther",
     }
+    if state["reachable"] is None:
+        if "reachable" not in m:
+            state["reachable_source"] = "missing"
+        else:
+            state["reachable_source"] = "null" if reachable is None else "invalid"
     for kind, schedule_season in (("therm", "heating"), ("cooling", "cooling")):
         room_mode = r.get(f"{kind}_setpoint_mode")
         state.update({

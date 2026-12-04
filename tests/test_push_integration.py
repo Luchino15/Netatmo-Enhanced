@@ -63,7 +63,7 @@ def entity_platforms():
                 PERCENTAGE="%",
             ),
             "homeassistant.exceptions": SimpleNamespace(HomeAssistantError=ValueError),
-            "homeassistant.helpers.device_registry": SimpleNamespace(DeviceInfo=dict),
+            "homeassistant.helpers.device_registry": SimpleNamespace(DeviceInfo=SimpleNamespace),
             "homeassistant.helpers.update_coordinator": SimpleNamespace(CoordinatorEntity=CoordinatorEntity),
         }
     with nullcontext() if HA_AVAILABLE else patch.dict(sys.modules, platform_doubles):
@@ -278,8 +278,8 @@ class PushIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(after), 11)
         for entity_id in before:
             with self.subTest(entity_id=entity_id):
-                before_ids = before[entity_id]._attr_device_info["identifiers"]
-                after_ids = after[entity_id]._attr_device_info["identifiers"]
+                before_ids = before[entity_id]._attr_device_info.identifiers
+                after_ids = after[entity_id]._attr_device_info.identifiers
                 self.assertEqual(before_ids, after_ids)
                 self.assertEqual(after_ids, {("netatmo_enhanced", MODULE)})
 

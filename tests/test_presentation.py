@@ -38,7 +38,7 @@ class PresentationFilesTests(unittest.TestCase):
             return json.loads((PACKAGE / path).read_text(encoding="utf-8"))
 
         self.assertEqual(read("strings.json"), read("translations/en.json"))
-        self.assertEqual(read("manifest.json")["version"], "1.0.0-rc.3")
+        self.assertEqual(read("manifest.json")["version"], "1.0.0-rc.4")
         for language, expected in MODES.items():
             catalog = read(f"translations/{language}.json")
             self.assertEqual(set(catalog["services"]), {

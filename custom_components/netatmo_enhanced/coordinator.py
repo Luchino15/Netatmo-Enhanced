@@ -16,7 +16,7 @@ from .command_history import CommandHistory
 from .const import BASE_URL, DOMAIN, SCOPES, token_scopes
 from .commands import (
     BOOST_DURATIONS, DEADLINE_TOLERANCE_SECONDS, HEATING_ROOM_OVERRIDES,
-    HEATING_HOME_OVERRIDES, SEASON_PREFIX, command, confirmed, heating_schedule_layers,
+    HEATING_HOME_OVERRIDES, SCHEDULE_MODES, SEASON_PREFIX, command, confirmed, heating_schedule_layers,
     requested_duration,
 )
 from .cloud_push import PushState, home_identity
@@ -90,13 +90,31 @@ class LocalFrostBoost:
     stream_epoch: int
     push_receiver: object
     saw_program: bool = False
-    invalidated: bool = False
+    invalidated: str | None = None
+
+    def scope_failure(self, state):
+        if state.get("reachable") is False:
+            return "device_unreachable"
+        if not state or any(state.get(key) is None for key in ("season", "home_mode", "room_mode")):
+            return "unknown_initial_state"
+        if not _same_device(self.before, state) or not state.get("home_id") or not state.get("room_id"):
+            return "device_or_room_changed"
+        if state["season"] != "heating":
+            return "season_changed"
+        if state["home_mode"] not in SCHEDULE_MODES:
+            return "incompatible_home_mode"
+        if state["room_mode"] not in SCHEDULE_MODES + HEATING_ROOM_OVERRIDES:
+            return "incompatible_room_mode"
+        if heating_schedule_layers(state) is None:
+            return "inconsistent_effective_mode"
+        if state.get("active_schedule_id") != self.before.get("active_schedule_id"):
+            return "schedule_changed"
+        if state.get("reachable_source") == "invalid":
+            return "reachability_undeclared"
+        return None
 
     def matches_scope(self, state):
-        layers = heating_schedule_layers(state)
-        return (layers is not None and layers[0] == "schedule" and state.get("reachable") is True
-                and _same_device(self.before, state)
-                and state.get("active_schedule_id") == self.before.get("active_schedule_id"))
+        return self.scope_failure(state) is None
 
 
 @dataclass
@@ -125,6 +143,7 @@ class CommandObservation:
     verify_heating_schedule_scope: bool = False
     stream_epoch: int = 0
     frost_boost: LocalFrostBoost | None = None
+    verification_failure: str | None = None
 
     @property
     def stage(self):
@@ -301,7 +320,7 @@ class EnhancedCoordinator(DataUpdateCoordinator):
                 self._observe_frost_boost(pending, state)
             if (result.reasons & {"unknown_schedule", "sequence_conflict", "sequence_reset_uncertain", "unsequenced_reversal"}
                     and home_identity(payload) == (pending.before["home_id"], None)):
-                pending.frost_boost.invalidated = True
+                pending.frost_boost.invalidated = pending.frost_boost.invalidated or "external_state_changed"
         if pending.verify_heating_schedule_scope and result.changed:
             if not pending.armed:
                 pending.control_changed |= any(state.get(key) != pending.before.get(key) for key in CONTROL_FIELDS)
@@ -328,17 +347,18 @@ class EnhancedCoordinator(DataUpdateCoordinator):
 
     def _observe_frost_boost(self, pending, state):
         sequence = pending.frost_boost
+        failure = sequence.scope_failure(state)
         if pending.kind == "preset" and pending.armed:
             if pending.matches_state(state):
                 sequence.saw_program = True
                 return
             if sequence.saw_program:
-                sequence.invalidated = True
+                sequence.invalidated = sequence.invalidated or failure or "external_state_changed"
         elif pending.armed:
             # The final write can complete normally. A resend has its own guards.
             return
-        if not sequence.matches_scope(state) or not self._same_override(pending.before, state):
-            sequence.invalidated = True
+        if failure or not self._same_override(pending.before, state):
+            sequence.invalidated = sequence.invalidated or failure or "external_state_changed"
 
     @callback
     def cloud_diagnostics(self):
@@ -608,6 +628,8 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         else:
             self._push_fields.clear()
         if pending is not None and pending.frost_boost is not None:
+            if self._last_raw_api.get(pending.mid, {}).get("reachable") is False:
+                pending.frost_boost.invalidated = "device_unreachable"
             self._observe_frost_boost(pending, fresh.get(pending.mid, {}))
         self._controls.observe(self.data or {}, fresh, "api", utc_now())
         for mid, (context, _) in list(self._known_boosts.items()):
@@ -742,6 +764,9 @@ class EnhancedCoordinator(DataUpdateCoordinator):
     async def _async_command(self, mid, kind, value):
         state = (self.data or {}).get(mid, {})
         if not state:
+            if kind in {"boost", "cycle_boost"} and (trace := self._command_trace()) is not None:
+                trace.observe_reachability("initial", state)
+                trace.guard("unknown_initial_state", "preflight")
             raise HomeAssistantError("Dati non disponibili: aggiorna prima il termostato")
         home = state["home_id"]
         intent = object()
@@ -758,31 +783,47 @@ class EnhancedCoordinator(DataUpdateCoordinator):
 
     async def _execute_command(self, mid, home, kind, value, intent, *, allow_cache=True):
         old = (self.data or {}).get(mid, {})
+        boost_request = kind in {"boost", "cycle_boost"}
+        local_frost = boost_request and _boost_may_need_local_release(old)
+        trace = self._command_trace()
+        if local_frost and trace is not None:
+            trace.observe_reachability("initial", old)
         if not self.last_update_success or old.get("home_id") != home:
+            if local_frost and trace is not None:
+                trace.guard("device_or_room_changed" if old.get("home_id") != home else "api_refresh_failed",
+                            "preflight")
             raise HomeAssistantError("Dati non disponibili: aggiorna prima il termostato")
         before = old
         heating_schedule_return = kind == "preset" and value == "schedule" and old.get("season") == "heating"
         verify_scope = heating_schedule_return and self._heating_schedule_requires_api(mid, old)
-        boost_request = kind in {"boost", "cycle_boost"}
-        cached = (allow_cache and not verify_scope and not (boost_request and _boost_may_need_local_release(old))
-                  and self._command_can_use_cache(old))
+        cached = allow_cache and not verify_scope and not local_frost and self._command_can_use_cache(old)
         if not cached:
             timing = {}
             await self.async_refresh_for("command", timing)
             before = (self.data or {}).get(mid, {})
             if timing.get("outcome") != "success":
+                if local_frost and trace is not None:
+                    trace.observe_reachability("published", before)
+                    trace.guard("api_refresh_failed", "preflight")
                 raise HomeAssistantError(
                     "Netatmo non raggiungibile: verifica iniziale non riuscita",
                     translation_domain=DOMAIN, translation_key="command_preflight_failed",
                 )
             if not _same_device(old, before) or before.get("season") != old.get("season"):
+                if local_frost and trace is not None:
+                    raw = self._last_raw_api.get(mid, {})
+                    trace.observe_reachability("published", before)
+                    trace.observe_reachability("raw_api", raw)
+                    trace.preflight_coherence(self._frost_preflight_coherent(before, raw))
+                    trace.guard("device_or_room_changed" if not _same_device(old, before) else "season_changed",
+                                "preflight")
                 raise HomeAssistantError("Stato o stagione cambiati: controlla i valori e riprova")
 
         if heating_schedule_return:
             verify_scope |= self._heating_schedule_requires_api(mid, before)
             if verify_scope:
                 self._check_heating_schedule_scope(mid, before)
-        if (trace := self._command_trace()) is not None:
+        if trace is not None:
             trace.before(before)
         label = kind if kind in NEW_COMMANDS else None
         if kind == "preset" and value == "schedule" and before.get("season") == "cooling":
@@ -796,10 +837,8 @@ class EnhancedCoordinator(DataUpdateCoordinator):
                 requested_duration(kind, value)
             except ValueError as exc:
                 raise HomeAssistantError(str(exc)) from exc
-            self._check_heating_schedule_scope(mid, before)
-            if heating_schedule_layers(before) != ("schedule", "hg") or before.get("reachable") is not True:
-                raise self._state_changed_error()
-            await self._boost_after_local_frost(mid, before, value, intent=intent, label=label)
+            sequence = self._verified_frost_boost(mid, old, before)
+            await self._boost_after_local_frost(mid, sequence, value, intent=intent, label=label)
             return
         after, raw, endpoint = await self._write_and_verify(
             mid, before, kind, value, intent=intent, label=label, cached_preflight=cached,
@@ -823,10 +862,42 @@ class EnhancedCoordinator(DataUpdateCoordinator):
                 translation_domain=DOMAIN, translation_key="command_unconfirmed",
             )
 
-    async def _boost_after_local_frost(self, mid, before, minutes, *, intent, label):
+    def _verified_frost_boost(self, mid, initial, before):
         sequence = LocalFrostBoost(before, self._push_epoch, self._verified_push_receiver())
+        raw = self._last_raw_api.get(mid, {})
+        coherent = self._frost_preflight_coherent(before, raw)
+        trace = self._command_trace()
+        if trace is not None:
+            trace.observe_reachability("initial", initial)
+            trace.observe_reachability("raw_api", raw)
+            trace.observe_reachability("published", before)
+            trace.preflight_coherence(coherent)
+        previously_unreachable = initial.get("reachable") is False and not (
+            raw.get("reachable") is True and before.get("reachable") is True
+        )
+        if raw.get("reachable") is False or previously_unreachable:
+            failure = "device_unreachable"
+        else:
+            failure = sequence.scope_failure(before)
+            if failure is None and (not coherent or sequence.scope_failure(raw)):
+                failure = "api_state_mismatch"
+        if failure is not None:
+            self._record_boost_guard(failure, "preflight")
+            if failure == "reachability_undeclared":
+                raise self._state_changed_error()
+            raise self._scope_unconfirmed_error()
+        return sequence
+
+    def _frost_preflight_coherent(self, state, raw):
+        layers = heating_schedule_layers(state)
+        return (layers == ("schedule", "hg") and layers == heating_schedule_layers(raw)
+                and _same_device(state, raw) and self._same_override(state, raw)
+                and state.get("active_schedule_id") == raw.get("active_schedule_id")
+                and (state.get("reachable") is False) == (raw.get("reachable") is False))
+
+    async def _boost_after_local_frost(self, mid, sequence, minutes, *, intent, label):
         after, _, _ = await self._write_and_verify(
-            mid, before, "preset", "schedule", intent=intent,
+            mid, sequence.before, "preset", "schedule", intent=intent,
             verify_heating_schedule_scope=True, frost_boost=sequence,
         )
         if not after:
@@ -856,12 +927,32 @@ class EnhancedCoordinator(DataUpdateCoordinator):
             return adapter.receiver
         return None
 
-    def _frost_boost_scope_is_current(self, pending, state):
+    def _frost_boost_failure(self, pending, state):
         sequence = pending.frost_boost
-        return (not sequence.invalidated and sequence.stream_epoch == self._push_epoch
-                and (sequence.push_receiver is None or sequence.push_receiver is self._verified_push_receiver())
-                and not self._shutdown_requested and self.last_update_success
-                and sequence.matches_scope(state) and self._same_override(pending.before, state))
+        raw = self._last_raw_api.get(pending.mid, {})
+        if raw.get("reachable") is False or state.get("reachable") is False:
+            return "device_unreachable"
+        if sequence.invalidated:
+            return sequence.invalidated
+        if (sequence.stream_epoch != self._push_epoch
+                or (sequence.push_receiver is not None and sequence.push_receiver is not self._verified_push_receiver())):
+            return "webhook_interrupted"
+        if self._shutdown_requested or not self.last_update_success:
+            return "intent_invalidated"
+        if failure := sequence.scope_failure(state) or sequence.scope_failure(raw):
+            return failure
+        if pending.kind == "preset" and not self._frost_preflight_coherent(state, raw):
+            return "api_state_mismatch"
+        # A local home push can be newer than the last raw API sample, which may still report hg.
+        if pending.kind == "boost" and raw.get("room_mode") not in ("hg", *SCHEDULE_MODES):
+            return "api_state_mismatch"
+        if not self._same_override(pending.before, state):
+            return "external_state_changed"
+        return None
+
+    def _record_boost_guard(self, reason, stage):
+        if (trace := self._command_trace()) is not None:
+            trace.guard(reason, stage)
 
     def _heating_schedule_requires_api(self, mid, current):
         raw = self._last_raw_api.get(mid, {})
@@ -876,10 +967,14 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         if (layers is None or layers != heating_schedule_layers(raw)
                 or not _same_device(current, raw) or current.get("reachable") is False or raw.get("reachable") is False
                 or (expected_override is not None and not self._same_override(expected_override, raw))):
-            raise HomeAssistantError(
-                "Impossibile verificare la modalità di abitazione e stanza. Aggiorna i dati e riprova.",
-                translation_domain=DOMAIN, translation_key="command_scope_unconfirmed",
-            )
+            raise self._scope_unconfirmed_error()
+
+    @staticmethod
+    def _scope_unconfirmed_error():
+        return HomeAssistantError(
+            "Impossibile verificare la modalità di abitazione e stanza. Aggiorna i dati e riprova.",
+            translation_domain=DOMAIN, translation_key="command_scope_unconfirmed",
+        )
 
     @staticmethod
     def _command_superseded_error():
@@ -943,12 +1038,18 @@ class EnhancedCoordinator(DataUpdateCoordinator):
             self._recovery["write_retries"] += 1
             return pending.request
         if pending.frost_boost is not None:
+            if pending.kind == "boost" and (trace := self._command_trace()) is not None:
+                trace.observe_reachability("before_activation", current)
+                trace.observe_reachability("before_activation_api", self._last_raw_api.get(pending.mid, {}))
             if self._command_intents.get(pending.before["home_id"]) is not pending.intent:
+                self._record_boost_guard("newer_request", pending.stage)
                 raise self._command_superseded_error()
-            if not self._frost_boost_scope_is_current(pending, current):
+            if failure := self._frost_boost_failure(pending, current):
+                self._record_boost_guard(failure, pending.stage)
                 raise self._state_changed_error()
         elif pending.kind == "boost" and _boost_may_need_local_release(current):
             # A newer local Antigelo may have appeared during OAuth or lock acquisition.
+            self._record_boost_guard("external_state_changed", "activate_boost")
             raise self._state_changed_error()
         verify_scope = pending.verify_heating_schedule_scope or (
             pending.kind == "preset" and pending.value == "schedule"
@@ -965,6 +1066,8 @@ class EnhancedCoordinator(DataUpdateCoordinator):
                     and (pending.control_changed or not self._same_override(pending.before, current)
                          or self._command_intents.get(current["home_id"]) is not pending.intent))
                 or command(current, pending.kind, pending.value, deadline=pending.deadline) != pending.request):
+            if pending.frost_boost is not None:
+                self._record_boost_guard("external_state_changed", pending.stage)
             raise self._state_changed_error()
         if pending.cached_preflight:
             if pending.stream_epoch != self._push_epoch or not self._command_can_use_cache(current):
@@ -1038,6 +1141,11 @@ class EnhancedCoordinator(DataUpdateCoordinator):
                 return after, raw, endpoint
             if pending.uncertain:
                 self._recovery["writes_unresolved_after_error"] += 1
+            if frost_boost is not None:
+                if kind == "preset":
+                    self._record_boost_guard(pending.verification_failure or "intermediate_not_confirmed", "intermediate")
+                else:
+                    self._record_boost_guard(pending.verification_failure or "final_not_confirmed", "final_confirmation")
             if (trace is not None and endpoint == "setthermmode" and verify_heating_schedule_scope
                     and before.get("room_mode") in HEATING_ROOM_OVERRIDES):
                 trace.row.setdefault("reason", "intermediate_not_confirmed")
@@ -1093,6 +1201,11 @@ class EnhancedCoordinator(DataUpdateCoordinator):
 
     def _confirmed_push(self, pending):
         after = (self.data or {}).get(pending.mid, {})
+        if pending.frost_boost is not None and (
+            pending.frost_boost.invalidated == "device_unreachable"
+            or self._last_raw_api.get(pending.mid, {}).get("reachable") is False
+        ):
+            return None
         return after if pending.ready.is_set() and pending.matches(after) else None
 
     async def _verify_write(self, pending, wait):
@@ -1112,6 +1225,7 @@ class EnhancedCoordinator(DataUpdateCoordinator):
             if after := self._confirmed_push(pending):
                 return after, {}, "push"
         if self._api_wait_remaining():
+            pending.verification_failure = "api_refresh_failed"
             return {}, {}, None
 
         self._push_counts["command_api_verifications"] += 1
@@ -1122,6 +1236,18 @@ class EnhancedCoordinator(DataUpdateCoordinator):
         after = (self.data or {}).get(pending.mid, {})
         raw = self._last_raw_api.get(pending.mid, {})
         before = pending.before
+        if (sequence := pending.frost_boost) is not None:
+            if pending.kind == "preset" and (trace := self._command_trace()) is not None:
+                trace.observe_reachability("intermediate", raw if raw.get("reachable") is False else after)
+            failure = "api_refresh_failed" if timing.get("outcome") != "success" else (
+                sequence.scope_failure(raw) or sequence.scope_failure(after)
+            )
+            if sequence.invalidated == "device_unreachable":
+                failure = sequence.invalidated
+            if failure is not None:
+                pending.verification_failure = failure
+                return {}, {}, None
+            pending.verification_failure = None
         if (timing.get("outcome") != "success" or not _same_device(before, after)
                 or not _same_device(before, raw) or after.get("reachable") is False
                 or raw.get("reachable") is False):
@@ -1144,15 +1270,21 @@ class EnhancedCoordinator(DataUpdateCoordinator):
     def _can_resend(self, pending):
         home = pending.before["home_id"]
         adapter = getattr(self, "webhook_v1", None)
+        if pending.frost_boost is not None:
+            current = (self.data or {}).get(pending.mid, {})
+            failure = ("newer_request" if self._command_intents.get(home) is not pending.intent
+                       else self._frost_boost_failure(pending, current))
+            if failure is None and pending.deadline is not None and pending.deadline <= utc_now().timestamp():
+                failure = "retry_deadline_expired"
+            if failure is not None:
+                self._record_boost_guard(failure, "retry_release" if pending.kind == "preset" else "retry_boost")
+                return False
         if (not self.cloud_push or pending.stream_epoch != self._push_epoch
                 or adapter is None or not adapter.command_cache_ready
                 or pending.kind == "temperature" or pending.control_changed
                 or self._confirmed_push(pending) or self._api_wait_remaining()
                 or self._command_intents.get(home) is not pending.intent
                 or (pending.deadline is not None and pending.deadline <= utc_now().timestamp())):
-            return False
-        if (pending.frost_boost is not None
-                and not self._frost_boost_scope_is_current(pending, (self.data or {}).get(pending.mid, {}))):
             return False
         for data in (self.data or {}, self._last_raw_api):
             if _home_controls(data, home) != pending.initial_control:

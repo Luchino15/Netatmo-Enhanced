@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0-rc.4 — Boost preflight reachability
+
+- Allows the two-stage Boost from local frost protection when reachability is unspecified and fresh API data verifies the expected device and control state. Explicitly unreachable states still block writes.
+- Preserves both state confirmations, the existing retry and concurrency checks, and the explicit reachability requirement for cached command preflight.
+- Adds bounded diagnostic details for reachability and blocked stages, while preserving compatibility with RC2 and RC3 archives.
+- Documents the RC3 reproduction and the first device retest using the existing dashboard action.
+
 ## 1.0.0-rc.3 — Boost after local frost protection
 
 - Restores the room’s schedule and verifies that intermediate state before starting Boost in heating when the home is scheduled and the room is in local frost protection.

@@ -106,6 +106,74 @@ class CommandHistoryTests(IsolatedAsyncioTestCase):
         await history.async_set_store(self.store([row]))
         self.assertEqual(history.snapshot()["previous_sessions"], [row])
 
+    async def test_reachability_reports_sources_without_turning_unknown_into_a_guard(self):
+        history = self.make_history()
+        trace = self.start_trace(history, action="boost", value=30)
+        trace.observe_reachability("initial", {**STATE, "reachable": True})
+        trace.observe_reachability("raw_api", {**STATE, "reachable": None, "reachable_source": "missing"})
+        trace.observe_reachability("published", {**STATE, "reachable": None, "reachable_source": "null"})
+        trace.preflight_coherence(True)
+        trace.intermediate({**STATE, "reachable": True}, "push")
+        trace.observe_reachability("before_activation", STATE)
+        history.append(trace, "confirmed", {**STATE, "reachable": None, "reachable_source": "invalid"})
+        row, = history.snapshot()["current_session"]
+        self.assertTrue(row["preflight_coherent"])
+        self.assertNotIn("guard_reason", row)
+        self.assertEqual(row["reachability"], {
+            "initial": {"status": "reachable"},
+            "raw_api": {"status": "unknown", "source": "missing"},
+            "published": {"status": "unknown", "source": "null"},
+            "intermediate": {"status": "reachable"},
+            "before_activation": {"status": "unknown"},
+            "final": {"status": "unknown", "source": "invalid"},
+        })
+
+    @skipUnless(HA_AVAILABLE, "requires Home Assistant Core Store")
+    async def test_guard_fields_persist_in_core_store(self):
+        from homeassistant.core import HomeAssistant
+
+        with TemporaryDirectory() as config:
+            history = self.make_history()
+            hass = HomeAssistant(config)
+            entry_id = "fixture-entry-history-rc4"
+            store = history_module.create_store(hass, entry_id)
+            await history.async_set_store(store)
+            trace = self.start_trace(history, action="boost", value=90)
+            trace.observe_reachability("initial", {**STATE, "reachable": False})
+            trace.observe_reachability("raw_api", {**STATE, "reachable": None, "reachable_source": "null"})
+            trace.observe_reachability("published", {**STATE, "reachable": False})
+            trace.preflight_coherence(False)
+            trace.guard("device_unreachable", "preflight")
+            trace.guard("api_state_mismatch", "activate_boost")
+            history.append(trace, "not_sent", {**STATE, "reachable": False}, "state_changed")
+            valid, = history.snapshot()["current_session"]
+            self.assertEqual(valid["guard_reason"], "device_unreachable")
+            self.assertEqual(valid["guard_stage"], "preflight")
+            self.assertEqual(valid["reachability"]["final"], {"status": "unreachable"})
+            self.assertFalse(valid["preflight_coherent"])
+            await history.async_close()
+
+            reopened = self.make_history()
+            reloaded_hass = HomeAssistant(config)
+            await reopened.async_set_store(history_module.create_store(reloaded_hass, entry_id))
+            self.assertEqual(reopened.snapshot()["previous_sessions"], [valid])
+            self.assertNotIn(entry_id, Path(store.path).read_text())
+
+    async def test_invalid_guard_and_reachability_fields_are_dropped_from_the_archive(self):
+        record = archived(2, reachability={
+            "initial": {"status": "unknown", "source": "private-fixture-source", "raw": "private-fixture-value"},
+            "before_activation": {"status": "private-fixture-status"},
+            "private-fixture-phase": {"status": "unknown", "source": "missing"},
+        }, guard_reason="private-fixture-reason", guard_stage="preflight", preflight_coherent=1)
+        loaded = self.make_history()
+        await loaded.async_set_store(self.store([record]))
+        sanitized, = loaded.snapshot()["previous_sessions"]
+        self.assertEqual(sanitized["reachability"], {"initial": {"status": "unknown"}})
+        self.assertNotIn("guard_reason", sanitized)
+        self.assertNotIn("guard_stage", sanitized)
+        self.assertNotIn("preflight_coherent", sanitized)
+        self.assertNotIn("private-fixture", json.dumps(sanitized))
+
     async def test_memory_only_by_default_is_bounded_and_clear_rejects_pending_trace(self):
         history = self.make_history()
         await history.async_set_store(None)

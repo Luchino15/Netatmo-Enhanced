@@ -40,9 +40,9 @@ class MultiBnsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([selector._attr_unique_id for selector in selectors],
                          [f"{HOME}_schedule_select"])
         self.assertEqual(selectors[0].mid, MODULE)
-        self.assertEqual(selectors[0]._attr_device_info["identifiers"], {(DOMAIN, MODULE)})
+        self.assertEqual(selectors[0]._attr_device_info.identifiers, {(DOMAIN, MODULE)})
         for module in (MODULE, SECOND_MODULE, COLOCATED_MODULE):
-            self.assertEqual(self.climate(module)._attr_device_info["identifiers"], {(DOMAIN, module)})
+            self.assertEqual(self.climate(module)._attr_device_info.identifiers, {(DOMAIN, module)})
 
         await self.deliver(room_event(1100, room_id=SECOND_ROOM, therm_measured_temperature=22, humidity=61))
         self.assertEqual(self.climate(SECOND_MODULE).native_current_temperature, 22)
@@ -111,11 +111,12 @@ class ReleaseVersionTests(unittest.IsolatedAsyncioTestCase):
                 Integration.resolve_from_root, hass, root, DOMAIN,
             )
             self.assertIsNotNone(integration)
-            self.assertEqual(integration.version, "1.0.0-rc.3")
+            self.assertEqual(integration.version, "1.0.0-rc.4")
             await hass.async_add_executor_job(_check_loadable_manifest, components / DOMAIN, DOMAIN)
         tag = f"v{integration.version}"
         self.assertTrue(is_valid_ref(tag))
         self.assertEqual(ref_version(f"tags/{tag}"), tag)
         self.assertTrue(is_newer_version(tag, "v0.6.0"))
         self.assertTrue(is_newer_version(tag, "v1.0.0-rc.2"))
+        self.assertTrue(is_newer_version(tag, "v1.0.0-rc.3"))
         self.assertTrue(is_newer_version("v1.0.0", tag))
